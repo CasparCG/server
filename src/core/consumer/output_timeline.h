@@ -22,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 
 namespace caspar::core {
 
@@ -30,8 +31,8 @@ namespace caspar::core {
 // leaves the machine, rather than with their own buffering.
 //
 // One instance is shared by every consumer of a channel through channel_info. Only one output
-// publishes: the first to claim it, identified by its port index. Readers check
-// video_delay_updates to tell whether anything is publishing.
+// publishes, through an output_timeline_publisher. Readers check video_delay_updates to tell
+// whether anything is publishing.
 struct output_timeline
 {
     // Delay from the moment the most recently scheduled frame was handed to the output to the
@@ -43,24 +44,63 @@ struct output_timeline
     std::atomic<std::uint64_t> late_frames{0};
     std::atomic<std::uint64_t> dropped_frames{0};
 
-    // Returns true if port_index is now (or already was) the publisher.
-    bool claim(int port_index)
+  private:
+    friend class output_timeline_publisher;
+
+    static constexpr std::uint64_t no_publisher = 0;
+    std::atomic<std::uint64_t>     publisher_{no_publisher};
+};
+
+// An output's right to publish to a channel's output_timeline.
+//
+// Each instance has its own token, so a release only clears a claim that instance still holds.
+// The claim is taken on first use rather than on construction: when an output replaces another
+// on the same channel, the old one may be destroyed later on another thread, and the new one
+// then takes over on the first frame after the old one has released. The destructor releases,
+// which also covers an owner whose constructor throws after this member was built.
+class output_timeline_publisher
+{
+  public:
+    explicit output_timeline_publisher(std::shared_ptr<output_timeline> timeline)
+        : timeline_(std::move(timeline))
+        , token_(next_token())
     {
-        int expected = no_publisher;
-        return publisher_.compare_exchange_strong(expected, port_index) || expected == port_index;
     }
 
-    void release(int port_index)
+    ~output_timeline_publisher()
     {
-        int expected = port_index;
-        publisher_.compare_exchange_strong(expected, no_publisher);
+        if (timeline_) {
+            auto expected = token_;
+            timeline_->publisher_.compare_exchange_strong(expected, output_timeline::no_publisher);
+        }
     }
 
-    [[nodiscard]] bool is_publisher(int port_index) const { return publisher_.load() == port_index; }
+    output_timeline_publisher(const output_timeline_publisher&)            = delete;
+    output_timeline_publisher& operator=(const output_timeline_publisher&) = delete;
+
+    // Returns the timeline if this instance publishes to it, claiming it first when nothing else
+    // does; otherwise nullptr.
+    output_timeline* acquire()
+    {
+        if (!timeline_) {
+            return nullptr;
+        }
+        auto expected = output_timeline::no_publisher;
+        if (timeline_->publisher_.compare_exchange_strong(expected, token_) || expected == token_) {
+            return timeline_.get();
+        }
+        return nullptr;
+    }
 
   private:
-    static constexpr int no_publisher = -1;
-    std::atomic<int>     publisher_{no_publisher};
+    static std::uint64_t next_token()
+    {
+        static std::atomic<std::uint64_t> next{output_timeline::no_publisher + 1};
+        return next.fetch_add(1);
+    }
+
+    const std::shared_ptr<output_timeline> timeline_;
+    const std::uint64_t                    token_;
 };
 
 // The steady-clock timestamp used for handover times, in nanoseconds.
