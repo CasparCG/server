@@ -664,6 +664,10 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
     std::queue<std::int64_t> handed_over_ns_;
     std::int64_t             popped_handed_over_ns_ = 0;
 
+    // The longest a stream-time query may take and still be used for the published delay: half of
+    // it is the most the midpoint can be off from the moment the card's position was read.
+    static constexpr std::int64_t max_stream_time_query_ns = 1'000'000;
+
     core::output_timeline_publisher timeline_;
 
     const int buffer_size_ = config_.buffer_depth(); // Minimum buffer-size 3.
@@ -1009,18 +1013,25 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
             // output on the same channel can measure its own delay from the same handover and hold
             // the difference, independently of how deep either buffer is. It is published only once
             // the frame has been scheduled on the primary port.
+            //
+            // The card's position and the host clock must be read together: anything between the
+            // two reads, such as this thread being pre-empted, would count as delay. The clock is
+            // read on both sides of the query, the midpoint is used, and a query that took longer
+            // than max_stream_time_query_ns is not used at all.
             std::optional<double> video_delay_ns;
             if (timeline && frame1_handed_over_ns != 0) {
                 BMDTimeValue stream_time = 0;
                 double       speed       = 0.0;
-                if (SUCCEEDED(output_->GetScheduledStreamTime(
-                        decklink_format_desc_.time_scale, &stream_time, &speed)) &&
-                    speed > 0.0) {
-                    video_delay_ns = core::handover_to_display_ns(core::output_timeline_now_ns(),
+                const auto   time_scale  = decklink_format_desc_.time_scale;
+                const auto   before_ns   = core::output_timeline_now_ns();
+                const auto   hr          = output_->GetScheduledStreamTime(time_scale, &stream_time, &speed);
+                const auto   after_ns    = core::output_timeline_now_ns();
+                if (SUCCEEDED(hr) && speed > 0.0 && after_ns - before_ns <= max_stream_time_query_ns) {
+                    video_delay_ns = core::handover_to_display_ns(before_ns + (after_ns - before_ns) / 2,
                                                                   frame1_handed_over_ns,
                                                                   video_display_time,
                                                                   stream_time,
-                                                                  decklink_format_desc_.time_scale);
+                                                                  time_scale);
                 }
             }
 
