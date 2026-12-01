@@ -33,6 +33,7 @@
 
 #include <core/consumer/channel_info.h>
 #include <core/consumer/frame_consumer.h>
+#include <core/consumer/output_timeline.h>
 #include <core/frame/frame.h>
 #include <core/frame/pixel_format.h>
 #include <core/video_format.h>
@@ -658,6 +659,17 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
     std::queue<core::const_frame> buffer_;
     int                           buffer_capacity_ = channel_format_desc_.field_count;
 
+    // When each queued frame was handed over (output_timeline_now_ns), in buffer_ order, so that
+    // its whole handover-to-display delay is known when it is scheduled.
+    std::queue<std::int64_t> handed_over_ns_;
+    std::int64_t             popped_handed_over_ns_ = 0;
+
+    // The longest a stream-time query may take and still be used for the published delay: half of
+    // it is the most the midpoint can be off from the moment the card's position was read.
+    static constexpr std::int64_t max_stream_time_query_ns = 1'000'000;
+
+    core::output_timeline_publisher timeline_;
+
     const int buffer_size_ = config_.buffer_depth(); // Minimum buffer-size 3.
 
     long long video_scheduled_ = 0;
@@ -681,12 +693,16 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
     std::shared_ptr<decklink_vanc> vanc_;
 
   public:
-    decklink_consumer(const configuration& config, core::video_format_desc channel_format_desc, int channel_index)
+    decklink_consumer(const configuration&                   config,
+                      core::video_format_desc                channel_format_desc,
+                      int                                    channel_index,
+                      std::shared_ptr<core::output_timeline> timeline)
         : channel_index_(channel_index)
         , config_(config)
         , format_strategy_(create_format_strategy(config))
         , channel_format_desc_(std::move(channel_format_desc))
         , decklink_format_desc_(get_decklink_format(config.primary, channel_format_desc_))
+        , timeline_(std::move(timeline))
     {
         graph_->set_color("tick-time", diagnostics::color(0.0f, 0.6f, 0.9f));
         graph_->set_color("late-frame", diagnostics::color(0.6f, 0.3f, 0.3f));
@@ -945,12 +961,20 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
              * TODO - track how the secondaries are doing by comparing IDeckLinkOutput::GetScheduledStreamTime
              */
 
+            core::output_timeline* const timeline = timeline_.acquire();
+
             if (result == bmdOutputFrameDisplayedLate) {
                 graph_->set_tag(diagnostics::tag_severity::WARNING, "late-frame");
+                if (timeline) {
+                    timeline->late_frames.fetch_add(1);
+                }
                 video_scheduled_ += decklink_format_desc_.duration;
                 audio_scheduled_ += dframe->nb_samples();
             } else if (result == bmdOutputFrameDropped) {
                 graph_->set_tag(diagnostics::tag_severity::WARNING, "dropped-frame");
+                if (timeline) {
+                    timeline->dropped_frames.fetch_add(1);
+                }
             } else if (result == bmdOutputFrameFlushed) {
                 graph_->set_tag(diagnostics::tag_severity::WARNING, "flushed-frame");
             }
@@ -969,7 +993,8 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                 }
             }
 
-            core::const_frame frame1 = pop();
+            core::const_frame frame1                = pop();
+            const auto        frame1_handed_over_ns = popped_handed_over_ns_;
             core::const_frame frame2;
 
             bool isInterlaced = mode_->GetFieldDominance() != bmdProgressiveFrame;
@@ -982,6 +1007,34 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                 return E_FAIL;
 
             BMDTimeValue video_display_time = video_scheduled_;
+
+            // How long this frame takes from handover to display: the time it has spent queued here
+            // plus how far its display slot is ahead of the card's playback position. An audio
+            // output on the same channel can measure its own delay from the same handover and hold
+            // the difference, independently of how deep either buffer is. It is published only once
+            // the frame has been scheduled on the primary port.
+            //
+            // The card's position and the host clock must be read together: anything between the
+            // two reads, such as this thread being pre-empted, would count as delay. The clock is
+            // read on both sides of the query, the midpoint is used, and a query that took longer
+            // than max_stream_time_query_ns is not used at all.
+            std::optional<double> video_delay_ns;
+            if (timeline && frame1_handed_over_ns != 0) {
+                BMDTimeValue stream_time = 0;
+                double       speed       = 0.0;
+                const auto   time_scale  = decklink_format_desc_.time_scale;
+                const auto   before_ns   = core::output_timeline_now_ns();
+                const auto   hr          = output_->GetScheduledStreamTime(time_scale, &stream_time, &speed);
+                const auto   after_ns    = core::output_timeline_now_ns();
+                if (SUCCEEDED(hr) && speed > 0.0 && after_ns - before_ns <= max_stream_time_query_ns) {
+                    video_delay_ns = core::handover_to_display_ns(before_ns + (after_ns - before_ns) / 2,
+                                                                  frame1_handed_over_ns,
+                                                                  video_display_time,
+                                                                  stream_time,
+                                                                  time_scale);
+                }
+            }
+
             video_scheduled_ += decklink_format_desc_.duration;
 
             std::vector<std::int32_t> audio_data;
@@ -1006,7 +1059,10 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                                                                  frame2,
                                                                  mode_->GetFieldDominance());
 
-                    schedule_next_video(image_data, nb_samples, video_display_time);
+                    if (schedule_next_video(image_data, nb_samples, video_display_time) && video_delay_ns) {
+                        timeline->video_delay_ns.store(*video_delay_ns);
+                        timeline->video_delay_updates.fetch_add(1);
+                    }
 
                     if (config_.embedded_audio) {
                         schedule_next_audio(std::move(audio_data), nb_samples);
@@ -1043,6 +1099,10 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
             if (!abort_request_) {
                 frame = buffer_.front();
                 buffer_.pop();
+                if (!handed_over_ns_.empty()) {
+                    popped_handed_over_ns_ = handed_over_ns_.front();
+                    handed_over_ns_.pop();
+                }
             }
         }
         buffer_cond_.notify_all();
@@ -1066,7 +1126,7 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
         audio_scheduled_ += nb_samples; // TODO - what if there are too many/few samples in this frame?
     }
 
-    void schedule_next_video(std::shared_ptr<void> image_data, int nb_samples, BMDTimeValue display_time)
+    bool schedule_next_video(std::shared_ptr<void> image_data, int nb_samples, BMDTimeValue display_time)
     {
         auto fmt        = format_strategy_->get_pixel_format();
         auto row_bytes  = format_strategy_->get_row_bytes(decklink_format_desc_.width);
@@ -1102,10 +1162,12 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
         if (FAILED(output_->ScheduleVideoFrame(
                 get_raw(fill_frame), display_time, decklink_format_desc_.duration, decklink_format_desc_.time_scale))) {
             CASPAR_LOG(error) << print() << L" Failed to schedule primary video.";
+            return false;
         }
+        return true;
     }
 
-    bool send(core::video_field field, core::const_frame frame)
+    bool send(core::video_field field, core::const_frame frame, std::int64_t handed_over_ns)
     {
         {
             std::lock_guard<std::mutex> lock(exception_mutex_);
@@ -1121,6 +1183,7 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                 buffer_cond_.wait(lock, [&] { return buffer_.size() < buffer_capacity_ || abort_request_; });
             }
             buffer_.push(std::move(frame));
+            handed_over_ns_.push(handed_over_ns);
         }
         buffer_cond_.notify_all();
 
@@ -1194,13 +1257,18 @@ struct decklink_consumer_proxy : public core::frame_consumer
         format_desc_ = format_desc;
         executor_.invoke([=, this] {
             consumer_.reset();
-            consumer_ = std::make_unique<decklink_consumer>(config_, format_desc, channel_info.index);
+            consumer_ =
+                std::make_unique<decklink_consumer>(config_, format_desc, channel_info.index, channel_info.timeline);
         });
     }
 
     std::future<bool> send(core::video_field field, core::const_frame frame) override
     {
-        return executor_.begin_invoke([=, this] { return consumer_->send(field, frame); });
+        // Stamp the handover here, on the channel's thread: the work below runs later on this
+        // output's own thread, after a wait for buffer space whose length depends only on how the
+        // channel and the card happen to be phased.
+        const auto handed_over_ns = core::output_timeline_now_ns();
+        return executor_.begin_invoke([=, this] { return consumer_->send(field, frame, handed_over_ns); });
     }
 
     std::future<bool> call(const std::vector<std::wstring>& params) override
