@@ -506,7 +506,7 @@ class renderer_client
         // A replaced navigation or failed child frame must not stop playout.
         if (errorCode == ERR_ABORTED)
             return;
-        CASPAR_LOG(warning) << print() << L" " << errorText.ToWString() << L" while loading url: \""
+        CASPAR_LOG(warning) << name_ << L" " << errorText.ToWString() << L" while loading url: \""
                             << failedUrl.ToWString() << L"\"";
 
         if (!frame->IsMain())

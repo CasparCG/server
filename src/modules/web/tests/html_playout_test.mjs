@@ -39,7 +39,8 @@ function update(data) {
         await amcp('CG 1-10 ADD 1 classic 1');
         await capture('01-classic', pixels => pixels.magenta > 500);
         await amcp('CG 1-10 UPDATE 1 "{}"');
-        await seenInLog(/missing-subframe\.html/);
+        await seenInLog(
+            /\[warning\][ \t]+html ERR_FILE_NOT_FOUND while loading url: "[^"\r\n]*\/missing-subframe\.html"\r?$/m);
         await Promise.race([cancelled, new Promise((_, fail) =>
             setTimeout(() => fail(new Error('Child navigation was never cancelled')), 5000).unref())]);
         await capture('02-classic-after-subframe-error', pixels => pixels.magenta > 500);

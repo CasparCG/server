@@ -35,6 +35,7 @@ endfunction()
 
 check_web_options(default ON ON)
 check_web_options(legacy-html-off OFF OFF -DENABLE_HTML=OFF)
+check_web_options(legacy-html-empty "" OFF -DENABLE_HTML=)
 check_web_options(web-only ON OFF -DENABLE_WEB=ON -DENABLE_HTML=OFF)
 check_web_options(web-disabled OFF OFF -DENABLE_WEB=OFF -DENABLE_HTML=ON)
 
@@ -57,6 +58,7 @@ function(check_reconfigure expected_web expected_html)
 endfunction()
 
 check_reconfigure(ON ON -UENABLE_WEB -UENABLE_HTML)
+check_reconfigure("" OFF -DENABLE_HTML=)
 check_reconfigure(OFF OFF -DENABLE_HTML=OFF)
 check_reconfigure(ON ON -DENABLE_HTML=ON)
 check_reconfigure(ON ON -DENABLE_WEB=ON)

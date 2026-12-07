@@ -4,7 +4,7 @@ set_property(CACHE ENABLE_WEB PROPERTY STRINGS AUTO ON OFF)
 
 # AUTO keeps the legacy ENABLE_HTML switch effective across reconfiguration.
 if (ENABLE_WEB STREQUAL "AUTO")
-    set(ENABLE_WEB ${ENABLE_HTML})
+    set(ENABLE_WEB "${ENABLE_HTML}")
 endif ()
 
 # Disable the modules for this build without discarding the user's choices.
