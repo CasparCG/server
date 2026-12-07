@@ -31,10 +31,10 @@ namespace caspar::html {
 
 void init(const core::module_dependencies& dependencies)
 {
-    dependencies.producer_registry->register_producer_factory(L"HTML Producer", html::create_producer);
-
     if (!web::initialized())
         return;
+
+    dependencies.producer_registry->register_producer_factory(L"HTML Producer", html::create_producer);
 
     dependencies.cg_registry->register_cg_producer(
         L"html",

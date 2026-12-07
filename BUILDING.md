@@ -103,3 +103,16 @@ If all goes to plan, a folder called 'staging' has been created with everything 
 -DDIAG_FONT_PATH - Specify an alternate path/font to use for the DIAG window. On linux, this will often want to be set to an absolute path of a font
 
 -DCASPARCG_BINARY_NAME=casparcg-server - (Linux only) generate the executable with the specified name. This also reconfigures the install target to be a bit more friendly with system package managers.
+
+## Test classic HTML playout
+
+From the repository root, run the HTML smoke test with Node.js, a Release
+server, FFmpeg and a fresh output directory:
+
+```text
+node src/modules/web/tests/html_playout_test.mjs <casparcg> <output-directory> <ffmpeg>
+```
+
+The test uses D3D11 on Windows. On Linux without a display, prefix the command
+with `xvfb-run -a`. It checks regular HTML and frame load failures, a second
+server that cannot open the first server's CEF profile, and clean shutdown.
