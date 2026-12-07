@@ -1,5 +1,6 @@
 /*
  * Copyright 2013 Sveriges Television AB http://casparcg.com/
+ * Copyright (c) 2026 CasparCG contributors
  *
  * This file is part of CasparCG (www.casparcg.com).
  *
@@ -16,23 +17,31 @@
  * You should have received a copy of the GNU General Public License
  * along with CasparCG. If not, see <http://www.gnu.org/licenses/>.
  *
- * Author: Julian Waller, julian@supergly.tv
+ * Author: Robert Nagy, ronag89@gmail.com
  */
 
 #pragma once
 
+#include <core/module_dependencies.h>
+
 #include <functional>
 #include <future>
 #include <string>
+#include <utility>
 
-namespace caspar::html {
+namespace caspar::web {
 
-const std::string REMOVE_MESSAGE_NAME = "CasparCGRemove";
-const std::string LOG_MESSAGE_NAME    = "CasparCGLog";
+inline const std::string REMOVE_MESSAGE_NAME = "CasparCGRemove";
+inline const std::string LOG_MESSAGE_NAME    = "CasparCGLog";
+
+bool intercept_command_line(int argc, char** argv);
+void init(const core::module_dependencies& dependencies);
+void uninit();
+bool initialized();
 
 void              invoke(const std::function<void()>& func);
 std::future<void> begin_invoke(const std::function<void()>& func);
 
 std::pair<bool, bool> is_gpu_shared_texture_enabled();
 
-} // namespace caspar::html
+} // namespace caspar::web
