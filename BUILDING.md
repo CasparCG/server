@@ -90,7 +90,9 @@ If all goes to plan, a folder called 'staging' has been created with everything 
 
 ## Build options
 
--DENABLE_HTML=OFF - useful if you lack CEF, and would like to build without that module.
+- `-DENABLE_WEB=AUTO` (default) makes the shared CEF renderer follow `ENABLE_HTML` on each configure.
+- `-DENABLE_WEB=OFF` disables the shared renderer and its modules for the current build.
+- `-DENABLE_HTML=OFF` disables classic HTML templates.
 
 -DUSE_STATIC_BOOST=ON - (Linux only, default OFF) statically link against Boost.
 
