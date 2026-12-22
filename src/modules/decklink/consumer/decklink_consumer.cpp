@@ -479,6 +479,7 @@ struct decklink_secondary_port final : public IDeckLinkVideoOutputCallback
     com_iface_ptr<IDeckLinkConfiguration>     configuration_ = iface_cast<IDeckLinkConfiguration>(decklink_);
     int                                       device_sync_group_;
     std::optional<core::const_frame>          first_field_;
+    std::shared_ptr<void>                     last_image_;
 
     const std::wstring model_name_ = get_model_name(decklink_);
 
@@ -536,12 +537,17 @@ struct decklink_secondary_port final : public IDeckLinkVideoOutputCallback
     ~decklink_secondary_port()
     {
         if (output_) {
-            if (device_sync_group_ == 0) {
-                output_->StopScheduledPlayback(0, nullptr, 0);
-            }
-
+            stop_playback();
             output_->DisableVideoOutput();
         }
+    }
+
+    void stop_playback()
+    {
+        if (device_sync_group_ == 0) {
+            output_->StopScheduledPlayback(0, nullptr, 0);
+        }
+        first_field_ = {};
     }
 
     [[nodiscard]] std::wstring print() const
@@ -594,6 +600,13 @@ struct decklink_secondary_port final : public IDeckLinkVideoOutputCallback
         auto image_data = format_strategy_->convert_frame_for_port(
             channel_format_desc_, decklink_format_desc_, output_config_, frame1, frame2, mode_->GetFieldDominance());
 
+        last_image_ = image_data;
+        schedule_next_video(image_data, 0, display_time);
+    }
+
+    void schedule_preroll_frame(BMDTimeValue display_time)
+    {
+        auto image_data = last_image_ ? last_image_ : format_strategy_->allocate_frame_data(decklink_format_desc_);
         schedule_next_video(image_data, 0, display_time);
     }
 
@@ -663,6 +676,17 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
     long long video_scheduled_ = 0;
     long long audio_scheduled_ = 0;
 
+    std::optional<BMDTimeValue> drift_since_;
+    int64_t                     restart_holdoff_ = 2; // seconds
+    std::atomic<bool>           restarting_{false};
+    std::mutex                  restart_mutex_;
+    std::thread                 restart_thread_;
+    std::shared_ptr<void>       last_image_;
+
+    mutable std::mutex    stats_mutex_;
+    std::optional<double> audio_drift_; // frames, positive = early
+    int                   playback_restarts_ = 0;
+
     boost::circular_buffer<std::vector<int32_t>> audio_container_{static_cast<unsigned long>(buffer_size_ + 1)};
 
     spl::shared_ptr<diagnostics::graph> graph_;
@@ -694,6 +718,10 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
         graph_->set_color("flushed-frame", diagnostics::color(0.4f, 0.3f, 0.8f));
         graph_->set_color("buffered-audio", diagnostics::color(0.9f, 0.9f, 0.5f));
         graph_->set_color("buffered-video", diagnostics::color(0.2f, 0.9f, 0.9f));
+        if (config.embedded_audio) {
+            graph_->set_color("audio-drift", diagnostics::color(1.0f, 0.5f, 0.0f));
+            graph_->set_color("playback-restart", diagnostics::color(1.0f, 0.0f, 0.0f));
+        }
 
         if (config.duplex != configuration::duplex_t::default_duplex) {
             set_duplex(iface_cast<IDeckLinkAttributes_v10_11>(decklink_),
@@ -751,6 +779,12 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
 
         if (config.embedded_audio) {
             enable_audio();
+
+            if (config.audio_drift_threshold >= buffer_size_ - 1) {
+                CASPAR_LOG(warning) << print() << L" audio-drift-threshold (" << config.audio_drift_threshold
+                                    << L" frames) is too high to be reached with " << buffer_size_
+                                    << L" buffered frames. Lower it, or increase buffer-depth.";
+            }
         }
 
         set_latency(configuration_, config.latency, print());
@@ -764,31 +798,7 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                 CASPAR_LOG(warning) << print() << L" Device does not support colorspace metadata.";
         }
 
-        if (config.embedded_audio) {
-            output_->BeginAudioPreroll();
-        }
-
-        for (int n = 0; n < buffer_size_; ++n) {
-            auto nb_samples = decklink_format_desc_.audio_cadence[n % decklink_format_desc_.audio_cadence.size()] *
-                              decklink_format_desc_.field_count;
-            if (config.embedded_audio) {
-                schedule_next_audio(std::vector<int32_t>(nb_samples * decklink_format_desc_.audio_channels),
-                                    nb_samples);
-            }
-
-            std::shared_ptr<void> image_data = format_strategy_->allocate_frame_data(decklink_format_desc_);
-
-            schedule_next_video(image_data, nb_samples, video_scheduled_);
-            for (auto& context : secondary_port_contexts_) {
-                context->schedule_next_video(image_data, 0, video_scheduled_);
-            }
-
-            video_scheduled_ += decklink_format_desc_.duration;
-        }
-
-        if (config.embedded_audio) {
-            output_->EndAudioPreroll();
-        }
+        preroll();
 
         wait_for_reference_lock();
 
@@ -799,6 +809,13 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
     {
         abort_request_ = true;
         buffer_cond_.notify_all();
+
+        {
+            std::lock_guard<std::mutex> lock(restart_mutex_);
+            if (restart_thread_.joinable()) {
+                restart_thread_.join();
+            }
+        }
 
         if (output_ != nullptr) {
             output_->StopScheduledPlayback(0, nullptr, 0);
@@ -891,6 +908,34 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
         }
     }
 
+    void preroll()
+    {
+        if (config_.embedded_audio) {
+            output_->BeginAudioPreroll();
+        }
+
+        for (int n = 0; n < buffer_size_; ++n) {
+            auto nb_samples = decklink_format_desc_.audio_cadence[n % decklink_format_desc_.audio_cadence.size()] *
+                              decklink_format_desc_.field_count;
+            if (config_.embedded_audio) {
+                schedule_next_audio(std::vector<int32_t>(nb_samples * decklink_format_desc_.audio_channels),
+                                    nb_samples);
+            }
+
+            auto image_data = last_image_ ? last_image_ : format_strategy_->allocate_frame_data(decklink_format_desc_);
+            schedule_next_video(image_data, nb_samples, video_scheduled_);
+            for (auto& context : secondary_port_contexts_) {
+                context->schedule_preroll_frame(video_scheduled_);
+            }
+
+            video_scheduled_ += decklink_format_desc_.duration;
+        }
+
+        if (config_.embedded_audio) {
+            output_->EndAudioPreroll();
+        }
+    }
+
     void start_playback()
     {
         if (FAILED(output_->StartScheduledPlayback(0, decklink_format_desc_.time_scale, 1.0))) {
@@ -929,6 +974,13 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
 
             reference_signal_detector_.detect_change([this]() { return print(); });
 
+            // A restart prerolls the replacements.
+            if (restarting_ || result == bmdOutputFrameFlushed) {
+                if (result == bmdOutputFrameFlushed)
+                    graph_->set_tag(diagnostics::tag_severity::WARNING, "flushed-frame");
+                return S_OK;
+            }
+
             auto dframe = reinterpret_cast<decklink_frame*>(completed_frame);
             // ++scheduled_frames_completed_;
 
@@ -949,10 +1001,9 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                 graph_->set_tag(diagnostics::tag_severity::WARNING, "late-frame");
                 video_scheduled_ += decklink_format_desc_.duration;
                 audio_scheduled_ += dframe->nb_samples();
+                drift_since_.reset(); // The skipped samples leave a temporary gap.
             } else if (result == bmdOutputFrameDropped) {
                 graph_->set_tag(diagnostics::tag_severity::WARNING, "dropped-frame");
-            } else if (result == bmdOutputFrameFlushed) {
-                graph_->set_tag(diagnostics::tag_severity::WARNING, "flushed-frame");
             }
 
             {
@@ -960,12 +1011,22 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                 output_->GetBufferedVideoFrameCount(&buffered);
                 graph_->set_value("buffered-video", static_cast<double>(buffered) / config_.buffer_depth());
 
-                if (config_.embedded_audio) {
-                    output_->GetBufferedAudioSampleFrameCount(&buffered);
+                if (config_.embedded_audio && SUCCEEDED(output_->GetBufferedAudioSampleFrameCount(&buffered))) {
                     graph_->set_value("buffered-audio",
                                       static_cast<double>(buffered) /
                                           (decklink_format_desc_.audio_cadence[0] * decklink_format_desc_.field_count *
                                            config_.buffer_depth()));
+                    if (audio_drifted(buffered)) {
+                        std::lock_guard<std::mutex> lock(restart_mutex_);
+                        if (abort_request_)
+                            return E_FAIL;
+                        restarting_ = true;
+                        if (restart_thread_.joinable()) {
+                            restart_thread_.join(); // Already finished.
+                        }
+                        restart_thread_ = std::thread([this] { restart_playback(); });
+                        return S_OK;
+                    }
                 }
             }
 
@@ -1006,6 +1067,7 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
                                                                  frame2,
                                                                  mode_->GetFieldDominance());
 
+                    last_image_ = image_data;
                     schedule_next_video(image_data, nb_samples, video_display_time);
 
                     if (config_.embedded_audio) {
@@ -1032,6 +1094,96 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
         }
 
         return S_OK;
+    }
+
+    // Each reference relock can move the card's embedded audio further ahead of the video, until it drops all of it.
+    // The drift has to outlast the gap left by a late frame, and the holdoff doubles while restarting does not help.
+    bool audio_drifted(UINT32 buffered)
+    {
+        const int64_t rate  = decklink_format_desc_.audio_sample_rate;
+        const int64_t frame = rate * decklink_format_desc_.duration / decklink_format_desc_.time_scale;
+        BMDTimeValue  now   = 0;
+        double        speed = 0;
+        if (FAILED(output_->GetScheduledStreamTime(rate, &now, &speed))) {
+            set_audio_drift({});
+            drift_since_.reset();
+            return false;
+        }
+
+        const int64_t lead  = audio_scheduled_ - now; // what the card should hold
+        const int64_t drift = lead - static_cast<int64_t>(buffered);
+        if (lead > 0) {
+            set_audio_drift(static_cast<double>(drift) / frame);
+        } else {
+            set_audio_drift({});
+        }
+
+        const double threshold = config_.audio_drift_threshold * frame;
+        if (threshold <= 0 || now < rate * restart_holdoff_ || lead <= frame || std::abs(drift) <= threshold) {
+            drift_since_.reset();
+            return false;
+        }
+        if (!drift_since_)
+            drift_since_ = now;
+        if (now - *drift_since_ < std::max(rate, lead))
+            return false;
+
+        restart_holdoff_ = now < rate * (restart_holdoff_ + 3) ? std::min<int64_t>(restart_holdoff_ * 2, 60) : 2;
+        CASPAR_LOG(warning) << print() << L" Embedded audio has drifted " << drift * 1000 / rate
+                            << L" ms from the video (" << buffered << L" samples buffered, " << lead
+                            << L" expected). Restarting scheduled playback.";
+        return true;
+    }
+
+    void set_audio_drift(std::optional<double> frames)
+    {
+        if (frames) {
+            graph_->set_value("audio-drift", 0.5 + *frames * 0.1);
+        }
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        audio_drift_ = frames;
+    }
+
+    // Runs on its own thread, as playback should not be stopped from the card's callback.
+    void restart_playback()
+    {
+        try {
+            output_->StopScheduledPlayback(0, nullptr, 0);
+            for (auto& context : secondary_port_contexts_) {
+                context->stop_playback();
+            }
+            if (config_.embedded_audio) {
+                output_->DisableAudioOutput();
+                enable_audio();
+            }
+
+            video_scheduled_ = 0;
+            audio_scheduled_ = 0;
+            drift_since_.reset();
+            set_audio_drift({});
+
+            int restarts;
+            {
+                std::lock_guard<std::mutex> lock(stats_mutex_);
+                restarts = ++playback_restarts_;
+            }
+            graph_->set_tag(diagnostics::tag_severity::WARNING, "playback-restart");
+            graph_->set_text(print() + L" restarts: " + std::to_wstring(restarts));
+
+            preroll();
+            wait_for_reference_lock();
+            restarting_ = false;
+            start_playback();
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lock(exception_mutex_);
+                exception_ = std::current_exception();
+            }
+            // No more callbacks will come, so unblock send() to report the error.
+            abort_request_ = true;
+            buffer_cond_.notify_all();
+            restarting_ = false;
+        }
     }
 
     core::const_frame pop()
@@ -1161,6 +1313,19 @@ struct decklink_consumer final : public IDeckLinkVideoOutputCallback
 
         return buffer.str();
     }
+
+    [[nodiscard]] core::monitor::state state() const
+    {
+        core::monitor::state        state;
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+
+        if (audio_drift_) {
+            state["audio-drift"] = *audio_drift_;
+        }
+        state["playback-restarts"] = playback_restarts_;
+
+        return state;
+    }
 };
 
 struct decklink_consumer_proxy : public core::frame_consumer
@@ -1219,7 +1384,14 @@ struct decklink_consumer_proxy : public core::frame_consumer
 
     [[nodiscard]] bool has_synchronization_clock() const override { return true; }
 
-    [[nodiscard]] core::monitor::state state() const override { return get_state_for_config(config_, format_desc_); }
+    [[nodiscard]] core::monitor::state state() const override
+    {
+        auto state = get_state_for_config(config_, format_desc_);
+        if (consumer_) {
+            state["decklink"] = consumer_->state();
+        }
+        return state;
+    }
 };
 
 spl::shared_ptr<core::frame_consumer> create_consumer(const std::vector<std::wstring>&     params,

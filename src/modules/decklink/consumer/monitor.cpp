@@ -55,8 +55,9 @@ core::monitor::state get_state_for_config(const configuration& config, const cor
 
     state["decklink"] = get_state_for_port(config.primary, channel_format);
 
-    state["decklink/embedded-audio"] = config.embedded_audio;
-    state["decklink/buffer-depth"]   = config.base_buffer_depth;
+    state["decklink/embedded-audio"]        = config.embedded_audio;
+    state["decklink/buffer-depth"]          = config.base_buffer_depth;
+    state["decklink/audio-drift-threshold"] = config.audio_drift_threshold;
 
     if (config.keyer == configuration::keyer_t::external_keyer) {
         state["decklink/keyer"] = std::wstring(L"external");

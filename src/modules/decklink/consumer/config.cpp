@@ -89,6 +89,15 @@ core::color_space get_color_space(const std::wstring& str)
     CASPAR_THROW_EXCEPTION(user_error() << msg_info(L"Invalid decklink color-space, must be bt601, bt709 or bt2020"));
 }
 
+double check_audio_drift_threshold(double frames)
+{
+    if (!(frames >= 0)) {
+        CASPAR_THROW_EXCEPTION(user_error()
+                               << msg_info(L"Invalid decklink audio-drift-threshold, must be 0 (disabled) or more"));
+    }
+    return frames;
+}
+
 configuration parse_xml_config(const boost::property_tree::wptree&  ptree,
                                const core::video_format_repository& format_repository,
                                const core::channel_info&            channel_info)
@@ -176,6 +185,8 @@ configuration parse_xml_config(const boost::property_tree::wptree&  ptree,
 
     config.embedded_audio    = ptree.get(L"embedded-audio", config.embedded_audio);
     config.base_buffer_depth = ptree.get(L"buffer-depth", config.base_buffer_depth);
+    config.audio_drift_threshold =
+        check_audio_drift_threshold(ptree.get(L"audio-drift-threshold", config.audio_drift_threshold));
 
     if (ptree.get_child_optional(L"ports")) {
         for (auto& xml_port : ptree | witerate_children(L"ports") | welement_context_iteration) {
@@ -239,6 +250,9 @@ configuration parse_amcp_config(const std::vector<std::wstring>&     params,
 
     config.embedded_audio   = contains_param(L"EMBEDDED_AUDIO", params);
     config.primary.key_only = contains_param(L"KEY_ONLY", params);
+
+    config.audio_drift_threshold =
+        check_audio_drift_threshold(get_param(L"AUDIO_DRIFT_THRESHOLD", params, config.audio_drift_threshold));
 
     config.color_space = channel_info.default_color_space;
 
