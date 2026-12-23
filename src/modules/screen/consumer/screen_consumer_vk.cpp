@@ -106,7 +106,7 @@ class vulkan_screen_consumer
     vk::CommandPool              command_pool_;
     vk::CommandBuffer            command_buffer_;
     vk::Semaphore                image_available_;
-    vk::Semaphore                render_finished_;
+    std::vector<vk::Semaphore>   render_finished_;
     vk::Fence                    in_flight_;
 
     tbb::concurrent_bounded_queue<core::const_frame> frame_buffer_;
@@ -188,9 +188,50 @@ class vulkan_screen_consumer
             is_running_ = false;
         }
 
-        in_flight_frame_ = core::const_frame();
         destroy_vulkan();
+        in_flight_frame_ = core::const_frame();
         window_.close();
+    }
+
+    bool poll_window()
+    {
+#if SFML_VERSION_MAJOR >= 3
+        while (const auto event = window_.pollEvent()) {
+            if (event->is<sf::Event::Closed>()) {
+                is_running_ = false;
+                return false;
+            }
+        }
+#else
+        sf::Event event;
+        while (window_.pollEvent(event)) {
+            if (event.type == sf::Event::Closed) {
+                is_running_ = false;
+                return false;
+            }
+        }
+#endif
+        return true;
+    }
+
+    void wait_device_idle(bool queue_already_locked)
+    {
+        if (queue_already_locked) {
+            vk_device().waitIdle();
+            return;
+        }
+        auto lock = device_->queue()->scoped_lock();
+        vk_device().waitIdle();
+    }
+
+    void destroy_present_semaphores()
+    {
+        for (auto semaphore : render_finished_) {
+            if (semaphore) {
+                vk_device().destroySemaphore(semaphore);
+            }
+        }
+        render_finished_.clear();
     }
 
     void create_window()
@@ -221,10 +262,17 @@ class vulkan_screen_consumer
             screen_height_ = format_desc_.square_height;
         }
 
+#if SFML_VERSION_MAJOR >= 3
+        sf::VideoMode mode{sf::Vector2u(static_cast<unsigned>(screen_width_), static_cast<unsigned>(screen_height_))};
+        auto          state = config_.windowed || config_.borderless ? sf::State::Windowed : sf::State::Fullscreen;
+        auto          style = config_.borderless ? sf::Style::None : sf::Style::Default;
+        window_.create(mode, u8(print()), style, state);
+#else
         const auto style = config_.borderless ? sf::Style::None
                            : config_.windowed ? sf::Style::Resize | sf::Style::Close
                                               : sf::Style::Fullscreen;
         window_.create(sf::VideoMode(screen_width_, screen_height_), u8(print()), style, sf::ContextSettings(0, 0, 0));
+#endif
         window_.setPosition(sf::Vector2i(screen_x_, screen_y_));
         window_.setMouseCursorVisible(config_.interactive);
         window_.setActive(false);
@@ -310,6 +358,12 @@ class vulkan_screen_consumer
 
         swapchain_        = vk_device().createSwapchainKHR(info);
         swapchain_images_ = vk_device().getSwapchainImagesKHR(swapchain_);
+
+        destroy_present_semaphores();
+        render_finished_.reserve(swapchain_images_.size());
+        for (size_t n = 0; n < swapchain_images_.size(); ++n) {
+            render_finished_.push_back(vk_device().createSemaphore({}));
+        }
 
         swapchain_views_.clear();
         for (auto image : swapchain_images_) {
@@ -485,7 +539,6 @@ class vulkan_screen_consumer
     void create_sync()
     {
         image_available_ = vk_device().createSemaphore({});
-        render_finished_ = vk_device().createSemaphore({});
         vk::FenceCreateInfo fence_info{};
         fence_info.flags = vk::FenceCreateFlagBits::eSignaled;
         in_flight_       = vk_device().createFence(fence_info);
@@ -493,22 +546,15 @@ class vulkan_screen_consumer
 
     void tick()
     {
-        sf::Event event;
-        while (window_.pollEvent(event)) {
-            if (event.type == sf::Event::Closed) {
-                is_running_ = false;
-                return;
-            }
+        if (!poll_window()) {
+            return;
         }
 
         core::const_frame frame;
         while (!frame_buffer_.try_pop(frame) && is_running_) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            while (window_.pollEvent(event)) {
-                if (event.type == sf::Event::Closed) {
-                    is_running_ = false;
-                    return;
-                }
+            if (!poll_window()) {
+                return;
             }
         }
         if (!frame || !is_running_) {
@@ -516,16 +562,13 @@ class vulkan_screen_consumer
         }
 
         auto texture = std::dynamic_pointer_cast<accelerator::vulkan::texture>(frame.texture());
-        if (!texture) {
-            return;
-        }
 
         auto window_size = window_.getSize();
         if (window_size.x == 0 || window_size.y == 0) {
             return;
         }
         if (window_size.x != swapchain_extent_.width || window_size.y != swapchain_extent_.height) {
-            recreate_swapchain();
+            recreate_swapchain(false);
         }
 
         auto wait_result = static_cast<VkResult>(vk_device().waitForFences(in_flight_, true, UINT64_MAX));
@@ -534,28 +577,35 @@ class vulkan_screen_consumer
         }
         in_flight_frame_ = frame;
 
-        auto acquire = vk_device().acquireNextImageKHR(swapchain_, UINT64_MAX, image_available_, nullptr);
-        if (acquire.result == vk::Result::eErrorOutOfDateKHR) {
-            recreate_swapchain();
+        uint32_t image_index    = 0;
+        auto     acquire_result = vk_device().acquireNextImageKHR(
+            swapchain_, UINT64_MAX, image_available_, nullptr, &image_index);
+        if (acquire_result == vk::Result::eErrorOutOfDateKHR) {
+            recreate_swapchain(false);
             return;
         }
-        if (acquire.result != vk::Result::eSuccess && acquire.result != vk::Result::eSuboptimalKHR) {
+        if (acquire_result != vk::Result::eSuccess && acquire_result != vk::Result::eSuboptimalKHR) {
+            return;
+        }
+        if (image_index >= render_finished_.size()) {
+            recreate_swapchain(false);
             return;
         }
         vk_device().resetFences(in_flight_);
-        uint32_t image_index = acquire.value;
 
-        vk::DescriptorImageInfo image_info{};
-        image_info.sampler     = sampler_;
-        image_info.imageView   = texture->view();
-        image_info.imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
-        vk::WriteDescriptorSet write{};
-        write.dstSet          = descriptor_set_;
-        write.dstBinding      = 0;
-        write.descriptorCount = 1;
-        write.descriptorType  = vk::DescriptorType::eCombinedImageSampler;
-        write.pImageInfo      = &image_info;
-        vk_device().updateDescriptorSets(write, nullptr);
+        if (texture) {
+            vk::DescriptorImageInfo image_info{};
+            image_info.sampler     = sampler_;
+            image_info.imageView   = texture->view();
+            image_info.imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
+            vk::WriteDescriptorSet write{};
+            write.dstSet          = descriptor_set_;
+            write.dstBinding      = 0;
+            write.descriptorCount = 1;
+            write.descriptorType  = vk::DescriptorType::eCombinedImageSampler;
+            write.pImageInfo      = &image_info;
+            vk_device().updateDescriptorSets(write, nullptr);
+        }
 
         command_buffer_.reset();
         command_buffer_.begin(vk::CommandBufferBeginInfo{vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
@@ -568,23 +618,26 @@ class vulkan_screen_consumer
         begin.clearValueCount   = 1;
         begin.pClearValues      = &clear;
         command_buffer_.beginRenderPass(begin, vk::SubpassContents::eInline);
-        command_buffer_.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline_);
-        vk::Viewport viewport{0.0f,
-                              0.0f,
-                              static_cast<float>(swapchain_extent_.width),
-                              static_cast<float>(swapchain_extent_.height),
-                              0.0f,
-                              1.0f};
-        vk::Rect2D scissor{{0, 0}, swapchain_extent_};
-        command_buffer_.setViewport(0, viewport);
-        command_buffer_.setScissor(0, scissor);
-        command_buffer_.bindDescriptorSets(
-            vk::PipelineBindPoint::eGraphics, pipeline_layout_, 0, descriptor_set_, nullptr);
-        command_buffer_.draw(3, 1, 0, 0);
+        if (texture) {
+            command_buffer_.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline_);
+            vk::Viewport viewport{0.0f,
+                                  0.0f,
+                                  static_cast<float>(swapchain_extent_.width),
+                                  static_cast<float>(swapchain_extent_.height),
+                                  0.0f,
+                                  1.0f};
+            vk::Rect2D scissor{{0, 0}, swapchain_extent_};
+            command_buffer_.setViewport(0, viewport);
+            command_buffer_.setScissor(0, scissor);
+            command_buffer_.bindDescriptorSets(
+                vk::PipelineBindPoint::eGraphics, pipeline_layout_, 0, descriptor_set_, nullptr);
+            command_buffer_.draw(3, 1, 0, 0);
+        }
         command_buffer_.endRenderPass();
         command_buffer_.end();
 
-        vk::PipelineStageFlags wait_stage = vk::PipelineStageFlagBits::eColorAttachmentOutput;
+        vk::PipelineStageFlags wait_stage     = vk::PipelineStageFlagBits::eColorAttachmentOutput;
+        vk::Semaphore          present_signal = render_finished_[image_index];
         vk::SubmitInfo         submit{};
         submit.waitSemaphoreCount   = 1;
         submit.pWaitSemaphores      = &image_available_;
@@ -592,7 +645,7 @@ class vulkan_screen_consumer
         submit.commandBufferCount   = 1;
         submit.pCommandBuffers      = &command_buffer_;
         submit.signalSemaphoreCount = 1;
-        submit.pSignalSemaphores    = &render_finished_;
+        submit.pSignalSemaphores    = &present_signal;
 
         {
             auto lock = device_->queue()->scoped_lock();
@@ -600,13 +653,13 @@ class vulkan_screen_consumer
 
             vk::PresentInfoKHR present{};
             present.waitSemaphoreCount = 1;
-            present.pWaitSemaphores    = &render_finished_;
+            present.pWaitSemaphores    = &present_signal;
             present.swapchainCount     = 1;
             present.pSwapchains        = &swapchain_;
             present.pImageIndices      = &image_index;
-            auto present_result = device_->queue()->vk_queue().presentKHR(present);
+            auto present_result        = device_->queue()->vk_queue().presentKHR(&present);
             if (present_result == vk::Result::eErrorOutOfDateKHR || present_result == vk::Result::eSuboptimalKHR) {
-                recreate_swapchain();
+                recreate_swapchain(true);
                 return;
             }
         }
@@ -615,9 +668,9 @@ class vulkan_screen_consumer
         tick_timer_.restart();
     }
 
-    void recreate_swapchain()
+    void recreate_swapchain(bool queue_already_locked)
     {
-        vk_device().waitIdle();
+        wait_device_idle(queue_already_locked);
         for (auto fb : framebuffers_) {
             vk_device().destroyFramebuffer(fb);
         }
@@ -626,6 +679,7 @@ class vulkan_screen_consumer
             vk_device().destroyImageView(view);
         }
         swapchain_views_.clear();
+        destroy_present_semaphores();
         if (swapchain_) {
             vk_device().destroySwapchainKHR(swapchain_);
             swapchain_ = nullptr;
@@ -648,11 +702,10 @@ class vulkan_screen_consumer
         if (!device_) {
             return;
         }
-        vk_device().waitIdle();
+        wait_device_idle(false);
         if (in_flight_)
             vk_device().destroyFence(in_flight_);
-        if (render_finished_)
-            vk_device().destroySemaphore(render_finished_);
+        destroy_present_semaphores();
         if (image_available_)
             vk_device().destroySemaphore(image_available_);
         if (command_pool_)
