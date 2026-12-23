@@ -36,6 +36,7 @@
 
 #include <common/diagnostics/graph.h>
 #include <common/executor.h>
+#include <common/future.h>
 #include <common/timer.h>
 
 #include <core/diagnostics/call_context.h>
@@ -225,19 +226,44 @@ struct video_channel::impl final
                     // Consume
                     caspar::timer consume_timer;
                     // Screen and system-audio get the current frame immediately.
-                    output_.begin_frame(mixed_frame, mixed_frame2, stage_frames.format_desc);
-                    if (mixed_frame) {
+                    const bool frame_accepted =
+                        output_.begin_frame(mixed_frame, mixed_frame2, stage_frames.format_desc);
+                    if (mixed_frame || mixed_frame2) {
                         host_job job;
                         job.frame  = mixed_frame;
                         job.frame2 = mixed_frame2;
-                        job.host   = mixer_.take_host_future();
-                        job.host2  = mixer_.take_host_future();
-                        if (need_host_frame) {
+                        job.host   = mixed_frame ? mixer_.take_host_future()
+                                                 : make_ready_future(array<const std::uint8_t>());
+                        job.host2  = mixed_frame2 ? mixer_.take_host_future()
+                                                  : make_ready_future(array<const std::uint8_t>());
+                        if (frame_accepted && mixed_frame && need_host_frame) {
                             const bool wait_for_host = output_.host_consumer_needs_sync();
-                            {
-                                std::lock_guard<std::mutex> lock(host_mutex_);
-                                host_queue_.push(std::move(job));
-                                ++host_pending_;
+                            constexpr std::size_t max_host_queue = 4;
+                            while (true) {
+                                host_job dropped;
+                                bool     drop = false;
+                                {
+                                    std::lock_guard<std::mutex> lock(host_mutex_);
+                                    if (host_queue_.size() < max_host_queue) {
+                                        host_queue_.push(std::move(job));
+                                        ++host_pending_;
+                                        break;
+                                    }
+                                    dropped = std::move(host_queue_.front());
+                                    host_queue_.pop();
+                                    --host_pending_;
+                                    drop = true;
+                                }
+                                if (drop) {
+                                    CASPAR_LOG(warning) << print() << " Dropped a delayed host frame.";
+                                    try {
+                                        dropped.host.get();
+                                        dropped.host2.get();
+                                    } catch (...) {
+                                        CASPAR_LOG_CURRENT_EXCEPTION();
+                                    }
+                                    host_cond_.notify_all();
+                                }
                             }
                             host_cond_.notify_one();
                             if (wait_for_host) {
@@ -282,7 +308,10 @@ struct video_channel::impl final
         CASPAR_LOG(info) << print() << " Uninitializing.";
         abort_request_ = true;
         thread_.join();
-        host_abort_ = true;
+        {
+            std::lock_guard<std::mutex> lock(host_mutex_);
+            host_abort_ = true;
+        }
         host_cond_.notify_all();
         if (host_thread_.joinable()) {
             host_thread_.join();

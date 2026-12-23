@@ -34,6 +34,7 @@
 #include <chrono>
 #include <map>
 #include <optional>
+#include <shared_mutex>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -50,6 +51,7 @@ struct output::impl
     video_format_desc                   format_desc_;
 
     std::mutex                                     consumers_mutex_;
+    std::shared_mutex                              delivery_mutex_;
     std::map<int, spl::shared_ptr<frame_consumer>> consumers_;
 
     std::optional<time_point_t> time_;
@@ -70,7 +72,8 @@ struct output::impl
 
     void add(int index, spl::shared_ptr<frame_consumer> consumer)
     {
-        remove(index);
+        std::unique_lock<std::shared_mutex> delivery_lock(delivery_mutex_);
+        remove_locked(index);
 
         consumer->initialize(format_desc_, channel_info_, index);
 
@@ -80,11 +83,17 @@ struct output::impl
 
     void add(const spl::shared_ptr<frame_consumer>& consumer) { add(consumer->index(), consumer); }
 
-    bool remove(int index)
+    bool remove_locked(int index)
     {
         std::lock_guard<std::mutex> lock(consumers_mutex_);
         auto                        count = consumers_.erase(index);
         return count > 0;
+    }
+
+    bool remove(int index)
+    {
+        std::unique_lock<std::shared_mutex> delivery_lock(delivery_mutex_);
+        return remove_locked(index);
     }
 
     bool remove(const spl::shared_ptr<frame_consumer>& consumer) { return remove(consumer->index()); }
@@ -131,9 +140,16 @@ struct output::impl
         return false;
     }
 
+    static bool has_host_pixels(const const_frame& frame)
+    {
+        return frame && !frame.pixel_format_desc().planes.empty() && frame.image_data(0).data();
+    }
+
     void deliver_host_frames(const const_frame& input_frame1, const const_frame& input_frame2)
     {
-        if (!input_frame1) {
+        std::shared_lock<std::shared_mutex> delivery_lock(delivery_mutex_);
+
+        if (!has_host_pixels(input_frame1)) {
             return;
         }
 
@@ -144,14 +160,14 @@ struct output::impl
         }
 
         auto send_field = [&](core::video_field field, const core::const_frame& frame) {
-            std::vector<std::future<bool>> futures;
+            std::vector<std::pair<int, std::future<bool>>> futures;
             for (auto it = consumers.begin(); it != consumers.end();) {
                 if (!it->second->needs_host_frame()) {
                     ++it;
                     continue;
                 }
                 try {
-                    futures.push_back(it->second->send(field, frame));
+                    futures.emplace_back(it->first, it->second->send(field, frame));
                     ++it;
                 } catch (...) {
                     CASPAR_LOG_CURRENT_EXCEPTION();
@@ -161,16 +177,26 @@ struct output::impl
                     consumers_.erase(index);
                 }
             }
-            for (auto& future : futures) {
+            for (auto& pending : futures) {
                 try {
-                    future.get();
+                    if (!pending.second.get()) {
+                        consumers.erase(pending.first);
+                        std::lock_guard<std::mutex> lock(consumers_mutex_);
+                        consumers_.erase(pending.first);
+                    }
                 } catch (...) {
                     CASPAR_LOG_CURRENT_EXCEPTION();
+                    consumers.erase(pending.first);
+                    std::lock_guard<std::mutex> lock(consumers_mutex_);
+                    consumers_.erase(pending.first);
                 }
             }
         };
 
         if (format_desc_.field_count == 2) {
+            if (!has_host_pixels(input_frame2)) {
+                return;
+            }
             send_field(core::video_field::a, input_frame1);
             send_field(core::video_field::b, input_frame2);
         } else {
@@ -240,6 +266,10 @@ struct output::impl
                 ++it;
                 continue;
             }
+            if (host_phase && !has_host_pixels(frame)) {
+                ++it;
+                continue;
+            }
             try {
                 pending_futures_.emplace_back(it->first, it->second->send(field, frame));
                 ++it;
@@ -287,7 +317,7 @@ struct output::impl
         }
     }
 
-    void begin_frame(const const_frame&             input_frame1,
+    bool begin_frame(const const_frame&             input_frame1,
                      const const_frame&             input_frame2,
                      const core::video_format_desc& format_desc)
     {
@@ -295,22 +325,35 @@ struct output::impl
         active_consumers_.clear();
         frame_open_ = false;
 
-        if (!prepare_frame(input_frame1, input_frame2, format_desc)) {
-            return;
-        }
-
+        bool format_changed = false;
         {
-            std::lock_guard<std::mutex> lock(consumers_mutex_);
-            active_consumers_ = consumers_;
+            std::shared_lock<std::shared_mutex> shared_lock(delivery_mutex_);
+            format_changed = format_desc_ != format_desc;
+            if (!format_changed) {
+                if (!prepare_frame(input_frame1, input_frame2, format_desc)) {
+                    return false;
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(consumers_mutex_);
+                    active_consumers_ = consumers_;
+                }
+
+                send_frames(input_frame1, input_frame2, false);
+                frame_open_ = true;
+                return true;
+            }
         }
 
-        send_frames(input_frame1, input_frame2, false);
-        frame_open_ = true;
+        std::unique_lock<std::shared_mutex> exclusive_lock(delivery_mutex_);
+        prepare_frame(input_frame1, input_frame2, format_desc);
+        return false;
     }
 
     void send_host_frames(const const_frame& input_frame1, const const_frame& input_frame2)
     {
-        if (!frame_open_ || !input_frame1) {
+        std::shared_lock<std::shared_mutex> delivery_lock(delivery_mutex_);
+        if (!frame_open_ || !has_host_pixels(input_frame1)) {
             return;
         }
 
@@ -385,9 +428,9 @@ void   output::operator()(const const_frame& frame, const const_frame& frame2, c
 {
     (*impl_)(frame, frame2, format_desc);
 }
-void output::begin_frame(const const_frame& frame, const const_frame& frame2, const video_format_desc& format_desc)
+bool output::begin_frame(const const_frame& frame, const const_frame& frame2, const video_format_desc& format_desc)
 {
-    impl_->begin_frame(frame, frame2, format_desc);
+    return impl_->begin_frame(frame, frame2, format_desc);
 }
 void output::send_host_frames(const const_frame& frame, const const_frame& frame2)
 {

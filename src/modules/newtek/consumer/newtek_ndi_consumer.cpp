@@ -254,10 +254,15 @@ struct newtek_ndi_consumer : public core::frame_consumer
                     if (format_desc_.field_count == 2 && allow_fields_) {
                         ndi_video_frame_.frame_format_type =
                             (frame_no_ % 2 ? NDIlib_frame_format_type_field_1 : NDIlib_frame_format_type_field_0);
-                        for (auto y = 0; y < ndi_video_frame_.yres; ++y) {
-                            std::memcpy(reinterpret_cast<char*>(ndi_video_frame_.p_data) + y * format_desc_.width * 4,
-                                        frame.image_data(0).data() + (y * 2 + frame_no_ % 2) * format_desc_.width * 4,
-                                        format_desc_.width * 4);
+                        auto* src = frame.image_data(0).data();
+                        if (src && ndi_video_frame_.p_data) {
+                            for (auto y = 0; y < ndi_video_frame_.yres; ++y) {
+                                std::memcpy(reinterpret_cast<char*>(ndi_video_frame_.p_data) + y * format_desc_.width * 4,
+                                            src + (y * 2 + frame_no_ % 2) * format_desc_.width * 4,
+                                            format_desc_.width * 4);
+                            }
+                        } else {
+                            ndi_video_frame_.p_data = nullptr;
                         }
                     } else {
                         ndi_video_frame_.p_data = const_cast<uint8_t*>(frame.image_data(0).begin());

@@ -642,7 +642,11 @@ struct host_strategy : public display_strategy
             }
 
             auto size_multiplier = self->config_.high_bitdepth ? 2 : 1;
-            std::memcpy(frame.ptr, in_frame.image_data(0).begin(), self->format_desc_.size * size_multiplier);
+            auto* src            = in_frame.image_data(0).data();
+            if (!src) {
+                return;
+            }
+            std::memcpy(frame.ptr, src, self->format_desc_.size * size_multiplier);
 
             GL(glBindBuffer(GL_PIXEL_UNPACK_BUFFER, frame.pbo));
             GL(glTextureSubImage2D(frame.tex,

@@ -33,6 +33,8 @@
 #include <common/log.h>
 #include <common/os/thread.h>
 
+#include <new>
+
 #include <GL/glew.h>
 
 #ifdef WIN32
@@ -304,6 +306,9 @@ struct device::impl : public std::enable_shared_from_this<impl>
 
             auto size    = static_cast<std::size_t>(source->size());
             auto storage = std::shared_ptr<void>(std::malloc(size), std::free);
+            if (!storage) {
+                throw std::bad_alloc();
+            }
             source->copy_to(storage.get());
             return array<const uint8_t>(reinterpret_cast<uint8_t*>(storage.get()), size, std::move(storage));
         });
