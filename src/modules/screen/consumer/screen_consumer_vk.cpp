@@ -27,6 +27,7 @@
 #include <accelerator/vulkan/util/barrier.h>
 #include <accelerator/vulkan/util/device.h>
 #include <accelerator/vulkan/util/texture.h>
+#include <accelerator/vulkan/util/transfer.h>
 #include <accelerator/vulkan/util/vulkan_queue.h>
 
 #include <common/diagnostics/graph.h>
@@ -35,11 +36,13 @@
 #include <common/log.h>
 #include <common/param.h>
 #include <common/timer.h>
+#include <common/timespan.h>
 #include <common/utf.h>
 
 #include <core/consumer/channel_info.h>
 #include <core/consumer/frame_consumer.h>
 #include <core/frame/frame.h>
+#include <core/frame/pixel_format.h>
 #include <core/video_format.h>
 
 #include <boost/algorithm/string.hpp>
@@ -47,8 +50,10 @@
 
 #include <tbb/concurrent_queue.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <thread>
 #include <vector>
 
@@ -59,20 +64,55 @@
 
 namespace caspar { namespace screen {
 
+enum class stretch
+{
+    none,
+    uniform,
+    fill,
+    uniform_to_fill
+};
+
 struct vulkan_configuration
 {
-    int          screen_index  = 0;
-    int          screen_x      = 0;
-    int          screen_y      = 0;
-    int          screen_width  = 0;
-    int          screen_height = 0;
-    bool         windowed      = true;
-    bool         vsync         = false;
-    bool         interactive   = true;
-    bool         borderless    = false;
-    bool         always_on_top = false;
-    bool         gpu_texture   = true;
-    std::wstring name;
+    enum class aspect_ratio
+    {
+        aspect_4_3 = 0,
+        aspect_16_9,
+        aspect_invalid,
+    };
+
+    enum class colour_spaces
+    {
+        RGB               = 0,
+        datavideo_full    = 1,
+        datavideo_limited = 2
+    };
+
+    int            screen_index  = 0;
+    int            screen_x      = 0;
+    int            screen_y      = 0;
+    int            screen_width  = 0;
+    int            screen_height = 0;
+    stretch        stretch_mode  = stretch::fill;
+    aspect_ratio   aspect        = aspect_ratio::aspect_invalid;
+    colour_spaces  colour_space  = colour_spaces::RGB;
+    bool           windowed      = true;
+    bool           vsync         = false;
+    bool           interactive   = true;
+    bool           borderless    = false;
+    bool           always_on_top = false;
+    bool           gpu_texture   = true;
+    bool           key_only      = false;
+    bool           sbs_key       = false;
+    timespan       delay;
+    std::wstring   name;
+};
+
+struct screen_push_constants
+{
+    int key_only     = 0;
+    int colour_space = 0;
+    int window_width = 0;
 };
 
 class vulkan_screen_consumer
@@ -82,10 +122,12 @@ class vulkan_screen_consumer
     core::video_format_desc                      format_desc_;
     int                                          channel_index_;
 
-    int screen_x_      = 0;
-    int screen_y_      = 0;
-    int screen_width_  = 0;
-    int screen_height_ = 0;
+    int screen_x_       = 0;
+    int screen_y_       = 0;
+    int screen_width_   = 0;
+    int screen_height_  = 0;
+    int square_width_   = 0;
+    int square_height_  = 0;
 
     sf::Window window_;
 
@@ -109,8 +151,9 @@ class vulkan_screen_consumer
     std::vector<vk::Semaphore>   render_finished_;
     vk::Fence                    in_flight_;
 
-    tbb::concurrent_bounded_queue<core::const_frame> frame_buffer_;
-    core::const_frame                                in_flight_frame_;
+    tbb::concurrent_bounded_queue<core::const_frame>     frame_buffer_;
+    core::const_frame                                    in_flight_frame_;
+    std::shared_ptr<accelerator::vulkan::texture>        host_texture_;
     std::atomic<bool>                                is_running_{true};
     std::thread                                      thread_;
     spl::shared_ptr<diagnostics::graph>              graph_;
@@ -125,8 +168,24 @@ class vulkan_screen_consumer
         , config_(std::move(config))
         , format_desc_(format_desc)
         , channel_index_(channel_index)
+        , square_width_(format_desc.square_width)
+        , square_height_(format_desc.square_height)
     {
-        frame_buffer_.set_capacity(std::max(1, format_desc_.field_count) + 1);
+        if (format_desc_.format == core::video_format::ntsc &&
+            config_.aspect == vulkan_configuration::aspect_ratio::aspect_4_3) {
+        } else if (config_.aspect == vulkan_configuration::aspect_ratio::aspect_16_9) {
+            square_width_ = format_desc.height * 16 / 9;
+        } else if (config_.aspect == vulkan_configuration::aspect_ratio::aspect_4_3) {
+            square_width_ = format_desc.height * 4 / 3;
+        }
+
+        auto delay_frames = config_.delay.in_frames(format_desc_.fps);
+        delay_frames      = std::clamp<int>(delay_frames, 0, format_desc_.fps);
+        CASPAR_LOG(info) << print() << " Latency: " << delay_frames << " frames";
+        frame_buffer_.set_capacity(delay_frames + std::max(1, format_desc_.field_count));
+        while (delay_frames--) {
+            frame_buffer_.push(core::const_frame{});
+        }
 
         graph_->set_color("tick-time", diagnostics::color(0.0f, 0.6f, 0.9f));
         graph_->set_text(print());
@@ -177,7 +236,18 @@ class vulkan_screen_consumer
             create_pipeline();
             create_sync();
 
-            CASPAR_LOG(info) << print() << L" Using Vulkan GPU texture for rendering.";
+            if (config_.gpu_texture) {
+                CASPAR_LOG(info) << print() << L" Using Vulkan GPU texture for rendering.";
+            } else {
+                CASPAR_LOG(info) << print() << L" Using frame copied to host for rendering.";
+            }
+            if (config_.colour_space == vulkan_configuration::colour_spaces::datavideo_full ||
+                config_.colour_space == vulkan_configuration::colour_spaces::datavideo_limited) {
+                CASPAR_LOG(info) << print() << L" Enabled colours conversion for DataVideo TC-100/TC-200 "
+                                 << (config_.colour_space == vulkan_configuration::colour_spaces::datavideo_full
+                                         ? L"(Full Range)."
+                                         : L"(Limited Range).");
+            }
 
             while (is_running_) {
                 tick();
@@ -189,6 +259,7 @@ class vulkan_screen_consumer
         }
 
         destroy_vulkan();
+        host_texture_.reset();
         in_flight_frame_ = core::const_frame();
         window_.close();
     }
@@ -255,15 +326,29 @@ class vulkan_screen_consumer
         if (config_.windowed) {
             screen_x_ += config_.screen_x;
             screen_y_ += config_.screen_y;
-            screen_width_  = config_.screen_width > 0 ? config_.screen_width : format_desc_.square_width;
-            screen_height_ = config_.screen_height > 0 ? config_.screen_height : format_desc_.square_height;
+
+            if (config_.screen_width > 0 && config_.screen_height > 0) {
+                screen_width_  = config_.screen_width;
+                screen_height_ = config_.screen_height;
+            } else if (config_.screen_width > 0) {
+                screen_width_  = config_.screen_width;
+                screen_height_ = square_height_ * config_.screen_width / square_width_;
+            } else if (config_.screen_height > 0) {
+                screen_height_ = config_.screen_height;
+                screen_width_  = square_width_ * config_.screen_height / square_height_;
+            } else {
+                screen_width_  = square_width_;
+                screen_height_ = square_height_;
+            }
         } else if (screen_width_ == 0) {
-            screen_width_  = format_desc_.square_width;
-            screen_height_ = format_desc_.square_height;
+            screen_width_  = square_width_;
+            screen_height_ = square_height_;
         }
 
+        const int window_width = config_.sbs_key ? screen_width_ * 2 : screen_width_;
+
 #if SFML_VERSION_MAJOR >= 3
-        sf::VideoMode mode{sf::Vector2u(static_cast<unsigned>(screen_width_), static_cast<unsigned>(screen_height_))};
+        sf::VideoMode mode{sf::Vector2u(static_cast<unsigned>(window_width), static_cast<unsigned>(screen_height_))};
         auto          state = config_.windowed || config_.borderless ? sf::State::Windowed : sf::State::Fullscreen;
         auto          style = config_.borderless ? sf::Style::None : sf::Style::Default;
         window_.create(mode, u8(print()), style, state);
@@ -271,7 +356,7 @@ class vulkan_screen_consumer
         const auto style = config_.borderless ? sf::Style::None
                            : config_.windowed ? sf::Style::Resize | sf::Style::Close
                                               : sf::Style::Fullscreen;
-        window_.create(sf::VideoMode(screen_width_, screen_height_), u8(print()), style, sf::ContextSettings(0, 0, 0));
+        window_.create(sf::VideoMode(window_width, screen_height_), u8(print()), style, sf::ContextSettings(0, 0, 0));
 #endif
         window_.setPosition(sf::Vector2i(screen_x_, screen_y_));
         window_.setMouseCursorVisible(config_.interactive);
@@ -433,10 +518,17 @@ class vulkan_screen_consumer
         set_info.pBindings    = &binding;
         set_layout_           = vk_device().createDescriptorSetLayout(set_info);
 
+        vk::PushConstantRange push_range{};
+        push_range.stageFlags = vk::ShaderStageFlagBits::eFragment;
+        push_range.offset     = 0;
+        push_range.size       = sizeof(screen_push_constants);
+
         vk::PipelineLayoutCreateInfo layout_info{};
-        layout_info.setLayoutCount = 1;
-        layout_info.pSetLayouts    = &set_layout_;
-        pipeline_layout_           = vk_device().createPipelineLayout(layout_info);
+        layout_info.setLayoutCount         = 1;
+        layout_info.pSetLayouts            = &set_layout_;
+        layout_info.pushConstantRangeCount = 1;
+        layout_info.pPushConstantRanges    = &push_range;
+        pipeline_layout_                   = vk_device().createPipelineLayout(layout_info);
 
         auto vert = create_shader(screen_vk_vertex, sizeof(screen_vk_vertex));
         auto frag = create_shader(screen_vk_fragment, sizeof(screen_vk_fragment));
@@ -504,9 +596,12 @@ class vulkan_screen_consumer
         vk_device().destroyShaderModule(vert);
         vk_device().destroyShaderModule(frag);
 
+        const bool nearest =
+            config_.colour_space == vulkan_configuration::colour_spaces::datavideo_full ||
+            config_.colour_space == vulkan_configuration::colour_spaces::datavideo_limited;
         vk::SamplerCreateInfo sampler_info{};
-        sampler_info.magFilter    = vk::Filter::eLinear;
-        sampler_info.minFilter    = vk::Filter::eLinear;
+        sampler_info.magFilter    = nearest ? vk::Filter::eNearest : vk::Filter::eLinear;
+        sampler_info.minFilter    = nearest ? vk::Filter::eNearest : vk::Filter::eLinear;
         sampler_info.addressModeU = vk::SamplerAddressMode::eClampToEdge;
         sampler_info.addressModeV = vk::SamplerAddressMode::eClampToEdge;
         sampler_info.addressModeW = vk::SamplerAddressMode::eClampToEdge;
@@ -544,6 +639,77 @@ class vulkan_screen_consumer
         in_flight_       = vk_device().createFence(fence_info);
     }
 
+    std::pair<float, float> target_ratio() const
+    {
+        const float content_width =
+            static_cast<float>(config_.sbs_key ? square_width_ * 2 : square_width_);
+        const float window_width  = static_cast<float>(std::max(1u, swapchain_extent_.width));
+        const float window_height = static_cast<float>(std::max(1u, swapchain_extent_.height));
+
+        if (config_.stretch_mode == stretch::fill) {
+            return {1.0f, 1.0f};
+        }
+        if (config_.stretch_mode == stretch::uniform) {
+            float aspect = content_width / static_cast<float>(std::max(1, square_height_));
+            float width  = std::min(1.0f, window_height * aspect / window_width);
+            float height = (window_width * width) / (window_height * aspect);
+            return {width, height};
+        }
+        if (config_.stretch_mode == stretch::uniform_to_fill) {
+            float wr    = content_width / window_width;
+            float hr    = static_cast<float>(square_height_) / window_height;
+            float r_inv = 1.0f / std::min(wr, hr);
+            return {wr * r_inv, hr * r_inv};
+        }
+
+        return {content_width / window_width, static_cast<float>(square_height_) / window_height};
+    }
+
+    void draw_region(float ndc_left, float ndc_right, float ratio_y, bool key_only)
+    {
+        const float window_width  = static_cast<float>(swapchain_extent_.width);
+        const float window_height = static_cast<float>(swapchain_extent_.height);
+        vk::Viewport viewport{(ndc_left + 1.0f) * 0.5f * window_width,
+                              (1.0f - ratio_y) * 0.5f * window_height,
+                              (ndc_right - ndc_left) * 0.5f * window_width,
+                              ratio_y * window_height,
+                              0.0f,
+                              1.0f};
+        if (viewport.width <= 0.0f || viewport.height <= 0.0f) {
+            return;
+        }
+
+        screen_push_constants push{};
+        push.key_only     = key_only ? 1 : 0;
+        push.colour_space = static_cast<int>(config_.colour_space);
+        push.window_width = static_cast<int>(swapchain_extent_.width);
+
+        vk::Rect2D scissor{{0, 0}, swapchain_extent_};
+        command_buffer_.setViewport(0, viewport);
+        command_buffer_.setScissor(0, scissor);
+        command_buffer_.pushConstants(
+            pipeline_layout_, vk::ShaderStageFlagBits::eFragment, 0, sizeof(push), &push);
+        command_buffer_.draw(3, 1, 0, 0);
+    }
+
+    std::shared_ptr<accelerator::vulkan::texture> resolve_texture(const core::const_frame& frame)
+    {
+        if (config_.gpu_texture) {
+            return std::dynamic_pointer_cast<accelerator::vulkan::texture>(frame.texture());
+        }
+
+        const auto& pixels = frame.image_data(0);
+        const auto& desc   = frame.pixel_format_desc();
+        if (!pixels.data() || desc.planes.empty()) {
+            return nullptr;
+        }
+
+        const auto& plane = desc.planes.front();
+        host_texture_ =
+            device_->transfer().copy_async(pixels, plane.width, plane.height, plane.stride, plane.depth).get();
+        return host_texture_;
+    }
+
     void tick()
     {
         if (!poll_window()) {
@@ -561,8 +727,6 @@ class vulkan_screen_consumer
             return;
         }
 
-        auto texture = std::dynamic_pointer_cast<accelerator::vulkan::texture>(frame.texture());
-
         auto window_size = window_.getSize();
         if (window_size.x == 0 || window_size.y == 0) {
             return;
@@ -576,6 +740,9 @@ class vulkan_screen_consumer
             return;
         }
         in_flight_frame_ = frame;
+        host_texture_.reset();
+
+        auto texture = resolve_texture(frame);
 
         uint32_t image_index    = 0;
         auto     acquire_result = vk_device().acquireNextImageKHR(
@@ -620,18 +787,15 @@ class vulkan_screen_consumer
         command_buffer_.beginRenderPass(begin, vk::SubpassContents::eInline);
         if (texture) {
             command_buffer_.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline_);
-            vk::Viewport viewport{0.0f,
-                                  0.0f,
-                                  static_cast<float>(swapchain_extent_.width),
-                                  static_cast<float>(swapchain_extent_.height),
-                                  0.0f,
-                                  1.0f};
-            vk::Rect2D scissor{{0, 0}, swapchain_extent_};
-            command_buffer_.setViewport(0, viewport);
-            command_buffer_.setScissor(0, scissor);
             command_buffer_.bindDescriptorSets(
                 vk::PipelineBindPoint::eGraphics, pipeline_layout_, 0, descriptor_set_, nullptr);
-            command_buffer_.draw(3, 1, 0, 0);
+            auto ratio = target_ratio();
+            if (config_.sbs_key) {
+                draw_region(-ratio.first, 0.0f, ratio.second, false);
+                draw_region(0.0f, ratio.first, ratio.second, true);
+            } else {
+                draw_region(-ratio.first, ratio.first, ratio.second, config_.key_only);
+            }
         }
         command_buffer_.endRenderPass();
         command_buffer_.end();
@@ -760,16 +924,40 @@ struct vulkan_screen_proxy : public core::frame_consumer
     std::wstring name() const override { return L"screen"; }
     bool         has_synchronization_clock() const override { return false; }
     bool         needs_host_frame() const override { return !config_.gpu_texture; }
-    int          index() const override { return 600 + config_.screen_index; }
+    int          index() const override { return 600 + (config_.key_only ? 10 : 0) + config_.screen_index; }
 
     core::monitor::state state() const override
     {
         core::monitor::state state;
-        state["screen/name"]  = config_.name;
-        state["screen/index"] = config_.screen_index;
+        state["screen/name"]          = config_.name;
+        state["screen/index"]         = config_.screen_index;
+        state["screen/key_only"]      = config_.key_only;
+        state["screen/always_on_top"] = config_.always_on_top;
         return state;
     }
 };
+
+static void apply_option_conflicts(vulkan_configuration& config)
+{
+    if (config.sbs_key && config.key_only) {
+        CASPAR_LOG(warning) << L" Key-only not supported with configuration of side-by-side fill and key. Ignored.";
+        config.key_only = false;
+    }
+
+    if ((config.colour_space == vulkan_configuration::colour_spaces::datavideo_full ||
+         config.colour_space == vulkan_configuration::colour_spaces::datavideo_limited) &&
+        config.sbs_key) {
+        CASPAR_LOG(warning) << L" Side-by-side fill and key not supported for DataVideo TC100/TC200. Ignored.";
+        config.sbs_key = false;
+    }
+
+    if ((config.colour_space == vulkan_configuration::colour_spaces::datavideo_full ||
+         config.colour_space == vulkan_configuration::colour_spaces::datavideo_limited) &&
+        config.key_only) {
+        CASPAR_LOG(warning) << L" Key only not supported for DataVideo TC100/TC200. Ignored.";
+        config.key_only = false;
+    }
+}
 
 static vulkan_configuration parse_params(const std::vector<std::wstring>& params)
 {
@@ -782,6 +970,11 @@ static vulkan_configuration parse_params(const std::vector<std::wstring>& params
     }
     config.windowed    = !contains_param(L"FULLSCREEN", params);
     config.gpu_texture = !contains_param(L"CPU", params);
+    if (contains_param(L"GPU", params)) {
+        config.gpu_texture = true;
+    }
+    config.key_only    = contains_param(L"KEY_ONLY", params);
+    config.sbs_key     = contains_param(L"SBS_KEY", params);
     config.interactive = !contains_param(L"NON_INTERACTIVE", params);
     config.borderless  = contains_param(L"BORDERLESS", params);
     if (contains_param(L"NAME", params))
@@ -794,6 +987,10 @@ static vulkan_configuration parse_params(const std::vector<std::wstring>& params
         config.screen_width = get_param(L"WIDTH", params, 0);
     if (contains_param(L"HEIGHT", params))
         config.screen_height = get_param(L"HEIGHT", params, 0);
+    if (contains_param(L"DELAY", params)) {
+        config.delay = timespan{u8(get_param(L"DELAY", params, L""))};
+    }
+    apply_option_conflicts(config);
     return config;
 }
 
@@ -825,11 +1022,39 @@ create_preconfigured_vulkan_consumer(const std::shared_ptr<accelerator::vulkan::
     config.screen_width  = ptree.get(L"width", config.screen_width);
     config.screen_height = ptree.get(L"height", config.screen_height);
     config.windowed      = ptree.get(L"windowed", config.windowed);
+    config.key_only      = ptree.get(L"key-only", config.key_only);
+    config.sbs_key       = ptree.get(L"sbs-key", config.sbs_key);
     config.vsync         = ptree.get(L"vsync", config.vsync);
     config.interactive   = ptree.get(L"interactive", config.interactive);
     config.borderless    = ptree.get(L"borderless", config.borderless);
     config.always_on_top = ptree.get(L"always-on-top", config.always_on_top);
     config.gpu_texture   = ptree.get(L"gpu-texture", config.gpu_texture);
+
+    auto colour_space_value = ptree.get(L"colour-space", L"RGB");
+    config.colour_space     = vulkan_configuration::colour_spaces::RGB;
+    if (colour_space_value == L"datavideo-full")
+        config.colour_space = vulkan_configuration::colour_spaces::datavideo_full;
+    else if (colour_space_value == L"datavideo-limited")
+        config.colour_space = vulkan_configuration::colour_spaces::datavideo_limited;
+
+    auto stretch_str = ptree.get(L"stretch", L"fill");
+    if (stretch_str == L"none") {
+        config.stretch_mode = stretch::none;
+    } else if (stretch_str == L"uniform") {
+        config.stretch_mode = stretch::uniform;
+    } else if (stretch_str == L"uniform_to_fill") {
+        config.stretch_mode = stretch::uniform_to_fill;
+    }
+
+    auto aspect_str = ptree.get(L"aspect-ratio", L"default");
+    if (aspect_str == L"16:9") {
+        config.aspect = vulkan_configuration::aspect_ratio::aspect_16_9;
+    } else if (aspect_str == L"4:3") {
+        config.aspect = vulkan_configuration::aspect_ratio::aspect_4_3;
+    }
+
+    config.delay = timespan{u8(ptree.get(L"delay", L"0"))};
+    apply_option_conflicts(config);
     return spl::make_shared<vulkan_screen_proxy>(device, config);
 }
 
