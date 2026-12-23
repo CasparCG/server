@@ -90,6 +90,25 @@ struct texture::impl
     }
 #endif
 
+    void copy_from(const texture& source)
+    {
+        GL(glCopyImageSubData(source.id(),
+                              GL_TEXTURE_2D,
+                              0,
+                              0,
+                              0,
+                              0,
+                              id_,
+                              GL_TEXTURE_2D,
+                              0,
+                              0,
+                              0,
+                              0,
+                              width_,
+                              height_,
+                              1));
+    }
+
     void copy_from(buffer& src)
     {
         src.bind();
@@ -144,6 +163,7 @@ void texture::clear() { impl_->clear(); }
 void texture::copy_from(int source) { impl_->copy_from(source); }
 #endif
 void              texture::copy_from(buffer& source) { impl_->copy_from(source); }
+void              texture::copy_from(const texture& source) { impl_->copy_from(source); }
 void              texture::copy_to(buffer& dest) { impl_->copy_to(dest); }
 int               texture::width() const { return impl_->width_; }
 int               texture::height() const { return impl_->height_; }

@@ -49,6 +49,15 @@ class output final
     // Send a frame to the output. If running an interlaced channel, two frames will be provided
     void operator()(const const_frame& frame, const const_frame& frame2, const video_format_desc& format_desc);
 
+    // GPU consumers and audio-only consumers can receive the frame as soon as the
+    // mixer texture is ready. Host consumers are sent later, after readback.
+    void begin_frame(const const_frame& frame, const const_frame& frame2, const video_format_desc& format_desc);
+    void send_host_frames(const const_frame& frame, const const_frame& frame2);
+    void deliver_host_frames(const const_frame& frame, const const_frame& frame2);
+    void finish_frame();
+
+    bool host_consumer_needs_sync() const;
+
     void add(const spl::shared_ptr<frame_consumer>& consumer);
     void add(int index, const spl::shared_ptr<frame_consumer>& consumer);
     bool remove(const spl::shared_ptr<frame_consumer>& consumer);

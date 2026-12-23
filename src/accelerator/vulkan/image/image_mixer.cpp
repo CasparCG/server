@@ -415,6 +415,10 @@ image_mixer::render(const core::video_format_desc& format_desc, bool need_host_f
 {
     return impl_->render(format_desc, need_host_frame);
 }
+std::future<array<const std::uint8_t>> image_mixer::take_host_readback()
+{
+    return make_ready_future(array<const std::uint8_t>());
+}
 core::mutable_frame image_mixer::create_frame(const void* tag, const core::pixel_format_desc& desc)
 {
     return impl_->create_frame(tag, desc);

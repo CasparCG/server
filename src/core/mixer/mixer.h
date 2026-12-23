@@ -24,8 +24,13 @@
 #include <common/bit_depth.h>
 #include <common/memory.h>
 
+#include <common/array.h>
+
 #include <core/fwd.h>
+#include <core/frame/frame.h>
 #include <core/monitor/monitor.h>
+
+#include <future>
 
 namespace caspar::diagnostics {
 class graph;
@@ -47,6 +52,16 @@ class mixer final
                            const video_format_desc& format_desc,
                            int                      nb_samples,
                            bool                     need_host_frame);
+
+    // Fill host bytes for a frame previously returned by operator() when the
+    // mixer handed out a GPU texture before the readback finished.
+    const_frame complete_host_frame(const_frame frame);
+
+    // Take the readback future for the frame just returned by operator()
+    // without waiting for the GPU download.
+    std::future<array<const std::uint8_t>> take_host_future();
+
+    static const_frame attach_host_bytes(const_frame frame, array<const std::uint8_t> bytes);
 
     void  set_master_volume(float volume);
     float get_master_volume();

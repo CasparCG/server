@@ -48,6 +48,8 @@
 #include <tbb/concurrent_unordered_map.h>
 
 #include <array>
+#include <cstdlib>
+#include <cstring>
 #include <future>
 #include <thread>
 
@@ -265,33 +267,50 @@ struct device::impl : public std::enable_shared_from_this<impl>
         });
     }
 
+    void wait_for_fence(GLsync fence, yield_context yield)
+    {
+        GL(glFlush());
+
+        deadline_timer timer(io_context_);
+        for (;;) {
+            auto wait = glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+            if (wait == GL_ALREADY_SIGNALED || wait == GL_CONDITION_SATISFIED) {
+                break;
+            }
+
+            timer.expires_from_now(boost::posix_time::microseconds(200));
+            timer.async_wait(yield);
+        }
+
+        glDeleteSync(fence);
+    }
+
+    std::future<void> sync_async()
+    {
+        return spawn_async([this](yield_context yield) {
+            auto fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            wait_for_fence(fence, yield);
+        });
+    }
+
     std::future<array<const uint8_t>> copy_async(const std::shared_ptr<texture>& source)
     {
-        return spawn_async([=, this](yield_context yield) {
+        auto gpu_done = spawn_async([=, this](yield_context yield) {
             auto buf = create_buffer(source->size(), false);
             source->copy_to(*buf);
 
             auto fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            wait_for_fence(fence, yield);
+            return buf;
+        });
 
-            GL(glFlush());
-
-            deadline_timer timer(io_context_);
-            for (auto n = 0; true; ++n) {
-                // TODO (perf) Smarter non-polling solution?
-                timer.expires_from_now(boost::posix_time::milliseconds(2));
-                timer.async_wait(yield);
-
-                auto wait = glClientWaitSync(fence, 0, 1);
-                if (wait == GL_ALREADY_SIGNALED || wait == GL_CONDITION_SATISFIED) {
-                    break;
-                }
-            }
-
-            glDeleteSync(fence);
-
-            auto ptr  = reinterpret_cast<uint8_t*>(buf->data());
-            auto size = buf->size();
-            return array<const uint8_t>(ptr, size, std::move(buf));
+        // Keep the GL thread free: memcpy out of the mapped PBO on a worker.
+        return std::async(std::launch::async, [gpu_done = std::move(gpu_done)]() mutable {
+            auto buf     = gpu_done.get();
+            auto size    = static_cast<std::size_t>(buf->size());
+            auto storage = std::shared_ptr<void>(std::malloc(size), std::free);
+            std::memcpy(storage.get(), buf->data(), size);
+            return array<const uint8_t>(reinterpret_cast<uint8_t*>(storage.get()), size, std::move(storage));
         });
     }
 
@@ -305,22 +324,7 @@ struct device::impl : public std::enable_shared_from_this<impl>
             tex->copy_from(source);
 
             auto fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-
-            GL(glFlush());
-
-            deadline_timer timer(io_context_);
-            for (auto n = 0; true; ++n) {
-                // TODO (perf) Smarter non-polling solution?
-                timer.expires_from_now(boost::posix_time::milliseconds(2));
-                timer.async_wait(yield);
-
-                auto wait = glClientWaitSync(fence, 0, 1);
-                if (wait == GL_ALREADY_SIGNALED || wait == GL_CONDITION_SATISFIED) {
-                    break;
-                }
-            }
-
-            glDeleteSync(fence);
+            wait_for_fence(fence, yield);
 
             return tex;
         });
@@ -455,6 +459,7 @@ std::future<array<const uint8_t>> device::copy_async(const std::shared_ptr<textu
 {
     return impl_->copy_async(source);
 }
+std::future<void> device::sync_async() { return impl_->sync_async(); }
 
 #ifdef WIN32
 std::shared_ptr<void> device::d3d_interop() const { return impl_->interop_handle_; }

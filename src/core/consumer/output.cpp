@@ -36,6 +36,7 @@
 #include <optional>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace caspar { namespace core {
 
@@ -52,6 +53,10 @@ struct output::impl
     std::map<int, spl::shared_ptr<frame_consumer>> consumers_;
 
     std::optional<time_point_t> time_;
+
+    std::map<int, spl::shared_ptr<frame_consumer>>     active_consumers_;
+    std::vector<std::pair<int, std::future<bool>>>     pending_futures_;
+    bool                                               frame_open_ = false;
 
   public:
     impl(const spl::shared_ptr<diagnostics::graph>& graph,
@@ -116,12 +121,65 @@ struct output::impl
         return false;
     }
 
-    void operator()(const const_frame&             input_frame1,
-                    const const_frame&             input_frame2,
-                    const core::video_format_desc& format_desc)
+    bool host_consumer_needs_sync()
     {
-        auto time = std::move(time_);
+        std::lock_guard<std::mutex> lock(consumers_mutex_);
+        for (auto& [index, consumer] : consumers_) {
+            if (consumer->needs_host_frame() && consumer->has_synchronization_clock())
+                return true;
+        }
+        return false;
+    }
 
+    void deliver_host_frames(const const_frame& input_frame1, const const_frame& input_frame2)
+    {
+        if (!input_frame1) {
+            return;
+        }
+
+        std::map<int, spl::shared_ptr<frame_consumer>> consumers;
+        {
+            std::lock_guard<std::mutex> lock(consumers_mutex_);
+            consumers = consumers_;
+        }
+
+        auto send_field = [&](core::video_field field, const core::const_frame& frame) {
+            std::vector<std::future<bool>> futures;
+            for (auto it = consumers.begin(); it != consumers.end();) {
+                if (!it->second->needs_host_frame()) {
+                    ++it;
+                    continue;
+                }
+                try {
+                    futures.push_back(it->second->send(field, frame));
+                    ++it;
+                } catch (...) {
+                    CASPAR_LOG_CURRENT_EXCEPTION();
+                    auto index = it->first;
+                    it         = consumers.erase(it);
+                    std::lock_guard<std::mutex> lock(consumers_mutex_);
+                    consumers_.erase(index);
+                }
+            }
+            for (auto& future : futures) {
+                try {
+                    future.get();
+                } catch (...) {
+                    CASPAR_LOG_CURRENT_EXCEPTION();
+                }
+            }
+        };
+
+        if (format_desc_.field_count == 2) {
+            send_field(core::video_field::a, input_frame1);
+            send_field(core::video_field::b, input_frame2);
+        } else {
+            send_field(core::video_field::progressive, input_frame1);
+        }
+    }
+
+    bool prepare_frame(const const_frame& input_frame1, const const_frame& input_frame2, const core::video_format_desc& format_desc)
+    {
         if (format_desc_ != format_desc) {
             std::lock_guard<std::mutex> lock(consumers_mutex_);
             for (auto it = consumers_.begin(); it != consumers_.end();) {
@@ -135,30 +193,30 @@ struct output::impl
             }
             format_desc_ = format_desc;
             time_        = {};
-            return;
+            return false;
         }
 
         // If no frame is provided, this should only happen when the channel has no consumers.
         // Take a shortcut and perform the sleep to let the channel tick correctly.
         if (!input_frame1) {
-            if (!time) {
-                time = std::chrono::high_resolution_clock::now();
+            if (!time_) {
+                time_ = std::chrono::high_resolution_clock::now();
             } else {
-                std::this_thread::sleep_until(*time);
+                std::this_thread::sleep_until(*time_);
             }
-            time_ = *time + std::chrono::microseconds(static_cast<int>(1e6 / format_desc_.hz));
+            time_ = *time_ + std::chrono::microseconds(static_cast<int>(1e6 / format_desc_.hz));
 
             // The state is otherwise only rebuilt below, so without this the last removed consumer
             // would keep being reported in INFO / OSC.
             state_ = {};
-            return;
+            return false;
         }
 
         const auto bytesPerComponent1 =
             input_frame1.pixel_format_desc().planes.at(0).depth == common::bit_depth::bit8 ? 1 : 2;
         if (input_frame1.size() != format_desc_.size * bytesPerComponent1) {
             CASPAR_LOG(warning) << print() << L" Invalid input frame size.";
-            return;
+            return false;
         }
 
         if (input_frame2) {
@@ -167,86 +225,139 @@ struct output::impl
 
             if (input_frame2.size() != format_desc_.size * bytesPerComponent2) {
                 CASPAR_LOG(warning) << print() << L" Invalid input frame size.";
-                return;
+                return false;
             }
         }
 
-        decltype(consumers_) consumers;
-        {
-            std::lock_guard<std::mutex> lock(consumers_mutex_);
-            consumers = consumers_;
-        }
+        return true;
+    }
 
-        // Consumers added after this frame was mixed may need host data it does not carry.
-        const bool host_bytes = input_frame1.image_data(0).data() != nullptr &&
-                                (!input_frame2 || input_frame2.image_data(0).data() != nullptr);
-
-        auto do_send = [this, &consumers, host_bytes](core::video_field field, const core::const_frame& frame) {
-            std::map<int, std::future<bool>> futures;
-
-            for (auto it = consumers.begin(); it != consumers.end();) {
-                if (!host_bytes && it->second->needs_host_frame()) {
-                    ++it;
-                    continue;
-                }
-                try {
-                    futures.emplace(it->first, it->second->send(field, frame));
-                    ++it;
-                } catch (...) {
-                    CASPAR_LOG_CURRENT_EXCEPTION();
-                    auto index = it->first;
-                    it         = consumers.erase(it);
-
-                    std::lock_guard<std::mutex> lock(consumers_mutex_);
-                    consumers_.erase(index);
-                }
+    void send_to_consumers(core::video_field field, const core::const_frame& frame, bool host_phase)
+    {
+        for (auto it = active_consumers_.begin(); it != active_consumers_.end();) {
+            const bool needs_host = it->second->needs_host_frame();
+            if (needs_host != host_phase) {
+                ++it;
+                continue;
             }
+            try {
+                pending_futures_.emplace_back(it->first, it->second->send(field, frame));
+                ++it;
+            } catch (...) {
+                CASPAR_LOG_CURRENT_EXCEPTION();
+                auto index = it->first;
+                it         = active_consumers_.erase(it);
 
-            for (auto& p : futures) {
-                try {
-                    if (!p.second.get()) {
-                        consumers.erase(p.first);
+                std::lock_guard<std::mutex> lock(consumers_mutex_);
+                consumers_.erase(index);
+            }
+        }
+    }
 
-                        std::lock_guard<std::mutex> lock(consumers_mutex_);
-                        consumers_.erase(p.first);
-                    }
-                } catch (...) {
-                    CASPAR_LOG_CURRENT_EXCEPTION();
-                    consumers.erase(p.first);
+    void wait_pending_sends()
+    {
+        for (auto& p : pending_futures_) {
+            try {
+                if (!p.second.get()) {
+                    active_consumers_.erase(p.first);
 
                     std::lock_guard<std::mutex> lock(consumers_mutex_);
                     consumers_.erase(p.first);
                 }
-            }
-        };
+            } catch (...) {
+                CASPAR_LOG_CURRENT_EXCEPTION();
+                active_consumers_.erase(p.first);
 
+                std::lock_guard<std::mutex> lock(consumers_mutex_);
+                consumers_.erase(p.first);
+            }
+        }
+        pending_futures_.clear();
+    }
+
+    void send_frames(const const_frame& input_frame1, const const_frame& input_frame2, bool host_phase)
+    {
         if (format_desc_.field_count == 2) {
-            do_send(core::video_field::a, input_frame1);
-            do_send(core::video_field::b, input_frame2);
+            send_to_consumers(core::video_field::a, input_frame1, host_phase);
+            wait_pending_sends();
+            send_to_consumers(core::video_field::b, input_frame2, host_phase);
+            wait_pending_sends();
         } else {
-            do_send(core::video_field::progressive, input_frame1);
+            send_to_consumers(core::video_field::progressive, input_frame1, host_phase);
+        }
+    }
+
+    void begin_frame(const const_frame&             input_frame1,
+                     const const_frame&             input_frame2,
+                     const core::video_format_desc& format_desc)
+    {
+        pending_futures_.clear();
+        active_consumers_.clear();
+        frame_open_ = false;
+
+        if (!prepare_frame(input_frame1, input_frame2, format_desc)) {
+            return;
         }
 
+        {
+            std::lock_guard<std::mutex> lock(consumers_mutex_);
+            active_consumers_ = consumers_;
+        }
+
+        send_frames(input_frame1, input_frame2, false);
+        frame_open_ = true;
+    }
+
+    void send_host_frames(const const_frame& input_frame1, const const_frame& input_frame2)
+    {
+        if (!frame_open_ || !input_frame1) {
+            return;
+        }
+
+        send_frames(input_frame1, input_frame2, true);
+    }
+
+    void finish_frame()
+    {
+        if (!frame_open_) {
+            return;
+        }
+
+        wait_pending_sends();
+
         monitor::state state;
-        for (auto& p : consumers) {
+        for (auto& p : active_consumers_) {
             state["port"][p.first]             = p.second->state();
             state["port"][p.first]["consumer"] = p.second->name();
         }
         state_ = std::move(state);
 
-        const auto needs_sync = std::all_of(
-            consumers.begin(), consumers.end(), [](auto& p) { return !p.second->has_synchronization_clock(); });
+        const auto needs_sync = std::all_of(active_consumers_.begin(), active_consumers_.end(), [](auto& p) {
+            return !p.second->has_synchronization_clock();
+        });
 
         if (needs_sync) {
-            if (!time) {
-                time = std::chrono::high_resolution_clock::now();
+            if (!time_) {
+                time_ = std::chrono::high_resolution_clock::now();
             } else {
-                std::this_thread::sleep_until(*time);
+                std::this_thread::sleep_until(*time_);
             }
-            time_ = *time + std::chrono::microseconds(static_cast<int>(1e6 / format_desc_.hz));
+            time_ = *time_ + std::chrono::microseconds(static_cast<int>(1e6 / format_desc_.hz));
         } else {
             time_.reset();
         }
+
+        active_consumers_.clear();
+        frame_open_ = false;
+    }
+
+    void operator()(const const_frame&             input_frame1,
+                    const const_frame&             input_frame2,
+                    const core::video_format_desc& format_desc)
+    {
+        begin_frame(input_frame1, input_frame2, format_desc);
+        send_host_frames(input_frame1, input_frame2);
+        finish_frame();
     }
 
     std::wstring print() const { return L"output[" + std::to_wstring(channel_info_.index) + L"]"; }
@@ -269,9 +380,23 @@ std::future<bool> output::call(int index, const std::vector<std::wstring>& param
 }
 size_t output::consumer_count() const { return impl_->consumer_count(); }
 bool   output::needs_host_frame() const { return impl_->needs_host_frame(); }
+bool   output::host_consumer_needs_sync() const { return impl_->host_consumer_needs_sync(); }
 void   output::operator()(const const_frame& frame, const const_frame& frame2, const video_format_desc& format_desc)
 {
-    return (*impl_)(frame, frame2, format_desc);
+    (*impl_)(frame, frame2, format_desc);
 }
+void output::begin_frame(const const_frame& frame, const const_frame& frame2, const video_format_desc& format_desc)
+{
+    impl_->begin_frame(frame, frame2, format_desc);
+}
+void output::send_host_frames(const const_frame& frame, const const_frame& frame2)
+{
+    impl_->send_host_frames(frame, frame2);
+}
+void output::deliver_host_frames(const const_frame& frame, const const_frame& frame2)
+{
+    impl_->deliver_host_frames(frame, frame2);
+}
+void                 output::finish_frame() { impl_->finish_frame(); }
 core::monitor::state output::state() const { return impl_->state_; }
 }} // namespace caspar::core
