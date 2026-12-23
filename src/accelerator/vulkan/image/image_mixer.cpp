@@ -96,9 +96,10 @@ class image_renderer
         if (layers.empty()) { // Bypass GPU with empty frame.
             static const std::vector<uint8_t, boost::alignment::aligned_allocator<uint8_t, 32>> buffer(max_frame_size_,
                                                                                                        0);
-            host_readbacks_.push(make_ready_future(array<const std::uint8_t>()));
-            return make_ready_future<std::tuple<array<const std::uint8_t>, std::shared_ptr<core::texture>>>(
+            auto result = make_ready_future<std::tuple<array<const std::uint8_t>, std::shared_ptr<core::texture>>>(
                 {array<const std::uint8_t>(buffer.data(), format_desc.size, true), nullptr});
+            host_readbacks_.push(make_ready_future(array<const std::uint8_t>()));
+            return result;
         }
 
         auto pass   = kernel_.create_renderpass(format_desc.square_width, format_desc.square_height);
@@ -110,17 +111,20 @@ class image_renderer
 
         // Read back from a clone so the screen consumer can keep sampling the
         // mixed texture while NDI and other host consumers pull host pixels.
+        std::future<array<const std::uint8_t>> host_readback;
         if (need_host_frame) {
             auto host_texture = kernel_.clone_attachment(target);
-            host_readbacks_.push(vulkan_->transfer().copy_async(host_texture));
+            host_readback     = vulkan_->transfer().copy_async(host_texture);
         } else {
-            host_readbacks_.push(make_ready_future(array<const std::uint8_t>()));
+            host_readback = make_ready_future(array<const std::uint8_t>());
         }
 
         kernel_.prepare_for_sampling(target);
 
-        return make_ready_future<std::tuple<array<const std::uint8_t>, std::shared_ptr<core::texture>>>(
+        auto result = make_ready_future<std::tuple<array<const std::uint8_t>, std::shared_ptr<core::texture>>>(
             {array<const std::uint8_t>(), target});
+        host_readbacks_.push(std::move(host_readback));
+        return result;
     }
 
     std::future<array<const std::uint8_t>> take_host_readback()

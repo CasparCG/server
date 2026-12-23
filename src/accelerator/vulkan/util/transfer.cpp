@@ -89,8 +89,8 @@ transfer::copy_async(const array<const uint8_t>& source, int width, int height, 
                               vk::AccessFlagBits2::eShaderRead,
                               vk::PipelineStageFlagBits2::eFragmentShader,
                               cmd);
-        tex->set_layout(vk::ImageLayout::eShaderReadOnlyOptimal);
     });
+    tex->set_layout(vk::ImageLayout::eShaderReadOnlyOptimal);
 
     return make_ready_future(std::move(tex));
 }
@@ -126,8 +126,8 @@ std::future<array<const uint8_t>> transfer::copy_async(const std::shared_ptr<tex
                               vk::PipelineStageFlagBits2::eTransfer,
                               cmd);
         cmd.copyImageToBuffer2(copyInfo);
-        source->set_layout(vk::ImageLayout::eTransferSrcOptimal);
     });
+    source->set_layout(vk::ImageLayout::eTransferSrcOptimal);
 
     return std::async(std::launch::deferred, [this, buf = std::move(buf), token]() mutable {
         if (!ctx_->wait(token)) {

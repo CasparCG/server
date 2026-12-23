@@ -303,8 +303,8 @@ struct image_kernel::impl
                                   vk::PipelineStageFlagBits2::eColorAttachmentOutput |
                                       vk::PipelineStageFlagBits2::eFragmentShader,
                                   cmd);
-            tex->set_layout(vk::ImageLayout::eRenderingLocalRead);
         });
+        tex->set_layout(vk::ImageLayout::eRenderingLocalRead);
 
         tex->set_depth(depth_);
 
@@ -520,9 +520,9 @@ struct image_kernel::impl
                                   vk::AccessFlagBits2::eColorAttachmentWrite,
                                   vk::PipelineStageFlagBits2::eColorAttachmentOutput,
                                   cmd);
-            clone->set_layout(vk::ImageLayout::eRenderingLocalRead);
-            source->set_layout(vk::ImageLayout::eRenderingLocalRead);
         });
+        clone->set_layout(vk::ImageLayout::eRenderingLocalRead);
+        source->set_layout(vk::ImageLayout::eRenderingLocalRead);
         if (!cmd_ctx_.wait(token)) {
             CASPAR_LOG(warning) << L"[Vulkan image_kernel] Timeout waiting for texture clone";
         }
@@ -544,8 +544,8 @@ struct image_kernel::impl
                                   vk::AccessFlagBits2::eShaderRead,
                                   vk::PipelineStageFlagBits2::eFragmentShader,
                                   cmd);
-            source->set_layout(vk::ImageLayout::eShaderReadOnlyOptimal);
         });
+        source->set_layout(vk::ImageLayout::eShaderReadOnlyOptimal);
         if (!cmd_ctx_.wait(token)) {
             CASPAR_LOG(warning) << L"[Vulkan image_kernel] Timeout waiting for sampling transition";
         }

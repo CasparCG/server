@@ -115,7 +115,11 @@ struct device::impl : public std::enable_shared_from_this<impl>
                                     .set_debug_callback(default_debug_callback)
 #endif
                                     .set_app_name("CasparCG")
+#ifdef WIN32
                                     .set_headless(false)
+#else
+                                    .set_headless(true)
+#endif
                                     .set_engine_name("CasparCG")
                                     .require_api_version(VK_API_VERSION_1_3)
 #ifdef WIN32
