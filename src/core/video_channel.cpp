@@ -89,6 +89,7 @@ struct video_channel::impl final
     std::atomic<bool>       host_abort_{false};
     int                     host_pending_ = 0;
     std::thread             host_thread_;
+    std::thread             host_cleanup_thread_;
 
     std::function<void(core::monitor::state)> tick_;
 
@@ -140,46 +141,58 @@ struct video_channel::impl final
         graph_->set_text(print());
         caspar::diagnostics::register_graph(graph_);
 
+        host_cleanup_thread_ = std::thread([this] {
+            set_thread_name(L"channel-host-clean-" + std::to_wstring(channel_info_.index));
+            while (true) {
+                host_job job;
+                {
+                    std::unique_lock<std::mutex> lock(host_mutex_);
+                    host_cond_.wait(lock, [&] { return host_abort_ || !host_discard_.empty(); });
+                    if (host_discard_.empty()) {
+                        break;
+                    }
+                    job = std::move(host_discard_.front());
+                    host_discard_.pop();
+                }
+                host_cond_.notify_all();
+
+                try {
+                    job.host.get();
+                    job.host2.get();
+                } catch (...) {
+                    CASPAR_LOG_CURRENT_EXCEPTION();
+                }
+            }
+        });
+
         host_thread_ = std::thread([this] {
             set_thread_name(L"channel-host-" + std::to_wstring(channel_info_.index));
             while (true) {
                 host_job job;
-                bool     discard = false;
                 {
                     std::unique_lock<std::mutex> lock(host_mutex_);
-                    host_cond_.wait(lock, [&] {
-                        return host_abort_ || !host_queue_.empty() || !host_discard_.empty();
-                    });
-                    if (!host_discard_.empty()) {
-                        job     = std::move(host_discard_.front());
-                        host_discard_.pop();
-                        discard = true;
-                    } else if (host_abort_ && host_queue_.empty()) {
+                    host_cond_.wait(lock, [&] { return host_abort_ || !host_queue_.empty(); });
+                    if (host_queue_.empty()) {
                         break;
-                    } else {
-                        job = std::move(host_queue_.front());
-                        host_queue_.pop();
                     }
+                    job = std::move(host_queue_.front());
+                    host_queue_.pop();
                 }
+                host_cond_.notify_all();
 
                 try {
-                    if (discard) {
-                        job.host.get();
-                        job.host2.get();
-                    } else {
-                        auto frame  = mixer::attach_host_bytes(std::move(job.frame), job.host.get());
-                        auto frame2 = mixer::attach_host_bytes(std::move(job.frame2), job.host2.get());
-                        output_.deliver_host_frames(frame, frame2);
-                    }
+                    auto frame  = mixer::attach_host_bytes(std::move(job.frame), job.host.get());
+                    auto frame2 = mixer::attach_host_bytes(std::move(job.frame2), job.host2.get());
+                    output_.deliver_host_frames(frame, frame2);
                 } catch (...) {
                     CASPAR_LOG_CURRENT_EXCEPTION();
                 }
 
-                if (!discard) {
+                {
                     std::lock_guard<std::mutex> lock(host_mutex_);
                     --host_pending_;
-                    host_cond_.notify_all();
                 }
+                host_cond_.notify_all();
             }
         });
 
@@ -250,34 +263,52 @@ struct video_channel::impl final
                                                  : make_ready_future(array<const std::uint8_t>());
                         job.host2  = mixed_frame2 ? mixer_.take_host_future()
                                                   : make_ready_future(array<const std::uint8_t>());
+                        constexpr std::size_t max_host_jobs = 4;
+                        auto discard_job = [&](host_job discarded) {
+                            std::unique_lock<std::mutex> lock(host_mutex_);
+                            host_cond_.wait(lock, [&] {
+                                return host_abort_ || host_discard_.size() < max_host_jobs;
+                            });
+                            host_discard_.push(std::move(discarded));
+                            lock.unlock();
+                            host_cond_.notify_all();
+                        };
+
                         if (frame_accepted && mixed_frame && need_host_frame) {
                             const bool wait_for_host = output_.host_consumer_needs_sync();
-                            constexpr std::size_t max_host_queue = 4;
-                            bool queued = false;
-                            {
-                                std::lock_guard<std::mutex> lock(host_mutex_);
-                                if (host_queue_.size() < max_host_queue) {
+                            if (wait_for_host) {
+                                std::unique_lock<std::mutex> lock(host_mutex_);
+                                host_cond_.wait(lock, [&] {
+                                    return host_abort_ || host_queue_.size() < max_host_jobs;
+                                });
+                                host_queue_.push(std::move(job));
+                                ++host_pending_;
+                                lock.unlock();
+                                host_cond_.notify_all();
+                                lock.lock();
+                                host_cond_.wait(lock, [&] { return host_pending_ == 0; });
+                            } else {
+                                host_job dropped;
+                                bool     drop = false;
+                                {
+                                    std::unique_lock<std::mutex> lock(host_mutex_);
+                                    if (host_queue_.size() >= max_host_jobs) {
+                                        dropped = std::move(host_queue_.front());
+                                        host_queue_.pop();
+                                        --host_pending_;
+                                        drop = true;
+                                    }
                                     host_queue_.push(std::move(job));
                                     ++host_pending_;
-                                    queued = true;
-                                } else {
-                                    host_discard_.push(std::move(job));
                                 }
-                            }
-                            if (queued) {
-                                host_cond_.notify_one();
-                                if (wait_for_host) {
-                                    std::unique_lock<std::mutex> lock(host_mutex_);
-                                    host_cond_.wait(lock, [&] { return host_pending_ == 0; });
+                                if (drop) {
+                                    CASPAR_LOG(warning) << print() << " Dropped a delayed host frame.";
+                                    discard_job(std::move(dropped));
                                 }
-                            } else {
-                                CASPAR_LOG(warning) << print() << " Dropped a delayed host frame.";
-                                host_cond_.notify_one();
+                                host_cond_.notify_all();
                             }
                         } else {
-                            std::lock_guard<std::mutex> lock(host_mutex_);
-                            host_discard_.push(std::move(job));
-                            host_cond_.notify_one();
+                            discard_job(std::move(job));
                         }
                     }
                     output_.finish_frame();
@@ -320,6 +351,9 @@ struct video_channel::impl final
         host_cond_.notify_all();
         if (host_thread_.joinable()) {
             host_thread_.join();
+        }
+        if (host_cleanup_thread_.joinable()) {
+            host_cleanup_thread_.join();
         }
     }
 

@@ -369,21 +369,22 @@ struct output::impl
         wait_pending_sends();
 
         monitor::state state;
+        bool           needs_sync = true;
         {
             std::lock_guard<std::mutex> lock(consumers_mutex_);
             for (auto& p : active_consumers_) {
-                if (consumers_.find(p.first) == consumers_.end()) {
+                auto current = consumers_.find(p.first);
+                if (current == consumers_.end() || current->second != p.second) {
                     continue;
                 }
                 state["port"][p.first]             = p.second->state();
                 state["port"][p.first]["consumer"] = p.second->name();
+                if (p.second->has_synchronization_clock()) {
+                    needs_sync = false;
+                }
             }
         }
         state_ = std::move(state);
-
-        const auto needs_sync = std::all_of(active_consumers_.begin(), active_consumers_.end(), [](auto& p) {
-            return !p.second->has_synchronization_clock();
-        });
 
         if (needs_sync) {
             if (!time_) {
