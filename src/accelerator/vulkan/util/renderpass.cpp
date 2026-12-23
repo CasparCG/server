@@ -106,6 +106,7 @@ void renderpass::commit()
     // One descriptor set per layer (= per draw), sized to this exact frame.
     auto descriptor_sets = _ctx->allocate_descriptor_sets(static_cast<uint32_t>(layers_.size()));
 
+    std::vector<std::shared_ptr<texture>> sampled_attachments;
     _ctx->record_and_submit([&](vk::CommandBuffer cmd_buffer) {
         vk::ClearValue clearColor{vk::ClearColorValue(std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f})};
 
@@ -161,6 +162,7 @@ void renderpass::commit()
                             vk::DependencyInfo dependencyInfo{};
                             dependencyInfo.setImageMemoryBarriers(memoryBarrier);
                             cmd_buffer.pipelineBarrier2(dependencyInfo);
+                            sampled_attachments.push_back(previous_attachment);
                         }
                     }
 
@@ -214,6 +216,10 @@ void renderpass::commit()
 
         cmd_buffer.endRendering();
     });
+
+    for (auto& attachment : sampled_attachments) {
+        attachment->set_layout(vk::ImageLayout::eShaderReadOnlyOptimal);
+    }
 }
 
 }}} // namespace caspar::accelerator::vulkan

@@ -23,8 +23,15 @@
 
 #include <core/module_dependencies.h>
 
-namespace caspar { namespace screen {
+#include <memory>
 
+namespace caspar { namespace accelerator {
+class accelerator_device;
+}
+
+namespace screen {
+
+void set_accelerator_device(std::shared_ptr<accelerator::accelerator_device> device);
 void init(const core::module_dependencies& dependencies);
 
 }} // namespace caspar::screen

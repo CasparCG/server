@@ -36,12 +36,16 @@
 
 #include <common/diagnostics/graph.h>
 #include <common/executor.h>
+#include <common/future.h>
 #include <common/timer.h>
 
 #include <core/diagnostics/call_context.h>
 #include <core/mixer/image/image_mixer.h>
 
+#include <condition_variable>
+#include <future>
 #include <mutex>
+#include <queue>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -69,6 +73,23 @@ struct video_channel::impl final
     std::shared_ptr<core::stage> stage_;
 
     uint64_t frame_counter_ = 0;
+
+    struct host_job
+    {
+        const_frame                            frame;
+        const_frame                            frame2;
+        std::future<array<const std::uint8_t>> host;
+        std::future<array<const std::uint8_t>> host2;
+    };
+
+    std::mutex              host_mutex_;
+    std::condition_variable host_cond_;
+    std::queue<host_job>    host_queue_;
+    std::queue<host_job>    host_discard_;
+    std::atomic<bool>       host_abort_{false};
+    int                     host_pending_ = 0;
+    std::thread             host_thread_;
+    std::thread             host_cleanup_thread_;
 
     std::function<void(core::monitor::state)> tick_;
 
@@ -119,6 +140,61 @@ struct video_channel::impl final
         graph_->set_color("osc-time", caspar::diagnostics::color(0.3f, 0.4f, 0.0f, 0.8f));
         graph_->set_text(print());
         caspar::diagnostics::register_graph(graph_);
+
+        host_cleanup_thread_ = std::thread([this] {
+            set_thread_name(L"channel-host-clean-" + std::to_wstring(channel_info_.index));
+            while (true) {
+                host_job job;
+                {
+                    std::unique_lock<std::mutex> lock(host_mutex_);
+                    host_cond_.wait(lock, [&] { return host_abort_ || !host_discard_.empty(); });
+                    if (host_discard_.empty()) {
+                        break;
+                    }
+                    job = std::move(host_discard_.front());
+                    host_discard_.pop();
+                }
+                host_cond_.notify_all();
+
+                try {
+                    job.host.get();
+                    job.host2.get();
+                } catch (...) {
+                    CASPAR_LOG_CURRENT_EXCEPTION();
+                }
+            }
+        });
+
+        host_thread_ = std::thread([this] {
+            set_thread_name(L"channel-host-" + std::to_wstring(channel_info_.index));
+            while (true) {
+                host_job job;
+                {
+                    std::unique_lock<std::mutex> lock(host_mutex_);
+                    host_cond_.wait(lock, [&] { return host_abort_ || !host_queue_.empty(); });
+                    if (host_queue_.empty()) {
+                        break;
+                    }
+                    job = std::move(host_queue_.front());
+                    host_queue_.pop();
+                }
+                host_cond_.notify_all();
+
+                try {
+                    auto frame  = mixer::attach_host_bytes(std::move(job.frame), job.host.get());
+                    auto frame2 = mixer::attach_host_bytes(std::move(job.frame2), job.host2.get());
+                    output_.deliver_host_frames(frame, frame2);
+                } catch (...) {
+                    CASPAR_LOG_CURRENT_EXCEPTION();
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(host_mutex_);
+                    --host_pending_;
+                }
+                host_cond_.notify_all();
+            }
+        });
 
         CASPAR_LOG(info) << print() << " Successfully Initialized.";
 
@@ -176,7 +252,66 @@ struct video_channel::impl final
 
                     // Consume
                     caspar::timer consume_timer;
-                    output_(mixed_frame, mixed_frame2, stage_frames.format_desc);
+                    // Screen and system-audio get the current frame immediately.
+                    const bool frame_accepted =
+                        output_.begin_frame(mixed_frame, mixed_frame2, stage_frames.format_desc);
+                    if (mixed_frame || mixed_frame2) {
+                        host_job job;
+                        job.frame  = mixed_frame;
+                        job.frame2 = mixed_frame2;
+                        job.host   = mixed_frame ? mixer_.take_host_future()
+                                                 : make_ready_future(array<const std::uint8_t>());
+                        job.host2  = mixed_frame2 ? mixer_.take_host_future()
+                                                  : make_ready_future(array<const std::uint8_t>());
+                        constexpr std::size_t max_host_jobs = 4;
+                        auto discard_job = [&](host_job discarded) {
+                            std::unique_lock<std::mutex> lock(host_mutex_);
+                            host_cond_.wait(lock, [&] {
+                                return host_abort_ || host_discard_.size() < max_host_jobs;
+                            });
+                            host_discard_.push(std::move(discarded));
+                            lock.unlock();
+                            host_cond_.notify_all();
+                        };
+
+                        if (frame_accepted && mixed_frame && need_host_frame) {
+                            const bool wait_for_host = output_.host_consumer_needs_sync();
+                            if (wait_for_host) {
+                                std::unique_lock<std::mutex> lock(host_mutex_);
+                                host_cond_.wait(lock, [&] {
+                                    return host_abort_ || host_queue_.size() < max_host_jobs;
+                                });
+                                host_queue_.push(std::move(job));
+                                ++host_pending_;
+                                lock.unlock();
+                                host_cond_.notify_all();
+                                lock.lock();
+                                host_cond_.wait(lock, [&] { return host_pending_ == 0; });
+                            } else {
+                                host_job dropped;
+                                bool     drop = false;
+                                {
+                                    std::unique_lock<std::mutex> lock(host_mutex_);
+                                    if (host_queue_.size() >= max_host_jobs) {
+                                        dropped = std::move(host_queue_.front());
+                                        host_queue_.pop();
+                                        --host_pending_;
+                                        drop = true;
+                                    }
+                                    host_queue_.push(std::move(job));
+                                    ++host_pending_;
+                                }
+                                if (drop) {
+                                    CASPAR_LOG(warning) << print() << " Dropped a delayed host frame.";
+                                    discard_job(std::move(dropped));
+                                }
+                                host_cond_.notify_all();
+                            }
+                        } else {
+                            discard_job(std::move(job));
+                        }
+                    }
+                    output_.finish_frame();
                     graph_->set_value("consume-time", consume_timer.elapsed() * stage_frames.format_desc.hz * 0.5);
 
                     graph_->set_value("frame-time", frame_timer.elapsed() * stage_frames.format_desc.hz * 0.5);
@@ -209,6 +344,17 @@ struct video_channel::impl final
         CASPAR_LOG(info) << print() << " Uninitializing.";
         abort_request_ = true;
         thread_.join();
+        {
+            std::lock_guard<std::mutex> lock(host_mutex_);
+            host_abort_ = true;
+        }
+        host_cond_.notify_all();
+        if (host_thread_.joinable()) {
+            host_thread_.join();
+        }
+        if (host_cleanup_thread_.joinable()) {
+            host_cleanup_thread_.join();
+        }
     }
 
     std::shared_ptr<core::route> route(int index = -1, route_mode mode = route_mode::foreground)

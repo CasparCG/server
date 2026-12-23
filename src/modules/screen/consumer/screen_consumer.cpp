@@ -47,6 +47,7 @@
 
 #include <tbb/concurrent_queue.h>
 
+#include <algorithm>
 #include <thread>
 #include <tuple> // std::ignore
 #include <utility>
@@ -111,7 +112,7 @@ struct configuration
     bool            always_on_top = false;
     colour_spaces   colour_space  = colour_spaces::RGB;
     bool            high_bitdepth = false;
-    bool            gpu_texture   = false;
+    bool            gpu_texture   = true;
 
     timespan        delay;
 };
@@ -202,7 +203,8 @@ struct screen_consumer
         delay_frames = std::clamp<int>(delay_frames, 0, format_desc_.fps);
         CASPAR_LOG(info) << print() << " Latency: " << delay_frames << " frames";
 
-        frame_buffer_.set_capacity(delay_frames + 1);
+        // Interlaced ticks deliver two fields at once; keep both in the queue.
+        frame_buffer_.set_capacity(delay_frames + std::max(1, format_desc_.field_count));
         while (delay_frames--) frame_buffer_.push(core::const_frame{});
 
         graph_->set_color("tick-time", diagnostics::color(0.0f, 0.6f, 0.9f));
@@ -454,7 +456,7 @@ struct screen_consumer
 
     std::future<bool> send(core::video_field field, const core::const_frame& frame)
     {
-        const int MAX_TRIES = 3;
+        const int MAX_TRIES = 8;
         int       count     = 0;
         while (count++ < MAX_TRIES && is_running_) {
             if (frame_buffer_.try_push(frame))
@@ -463,7 +465,7 @@ struct screen_consumer
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
 
-        if (count == MAX_TRIES) {
+        if (count >= MAX_TRIES) {
             graph_->set_tag(diagnostics::tag_severity::WARNING, "dropped-frame");
         }
 
@@ -640,7 +642,11 @@ struct host_strategy : public display_strategy
             }
 
             auto size_multiplier = self->config_.high_bitdepth ? 2 : 1;
-            std::memcpy(frame.ptr, in_frame.image_data(0).begin(), self->format_desc_.size * size_multiplier);
+            auto* src            = in_frame.image_data(0).data();
+            if (!src) {
+                return;
+            }
+            std::memcpy(frame.ptr, src, self->format_desc_.size * size_multiplier);
 
             GL(glBindBuffer(GL_PIXEL_UNPACK_BUFFER, frame.pbo));
             GL(glTextureSubImage2D(frame.tex,
@@ -770,6 +776,8 @@ struct screen_consumer_proxy : public core::frame_consumer
 
     bool has_synchronization_clock() const override { return false; }
 
+    bool needs_host_frame() const override { return !config_.gpu_texture; }
+
     int index() const override { return 600 + (config_.key_only ? 10 : 0) + config_.screen_index; }
 
     core::monitor::state state() const override
@@ -804,7 +812,10 @@ spl::shared_ptr<core::frame_consumer> create_consumer(const std::vector<std::wst
     }
 
     config.windowed    = !contains_param(L"FULLSCREEN", params);
-    config.gpu_texture = contains_param(L"GPU", params);
+    config.gpu_texture = !contains_param(L"CPU", params);
+    if (contains_param(L"GPU", params)) {
+        config.gpu_texture = true;
+    }
     config.key_only    = contains_param(L"KEY_ONLY", params);
     config.sbs_key     = contains_param(L"SBS_KEY", params);
     config.interactive = !contains_param(L"NON_INTERACTIVE", params);

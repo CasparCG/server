@@ -43,6 +43,7 @@
 #include <core/video_format.h>
 
 #include <modules/image/consumer/image_consumer.h>
+#include <modules/screen/screen.h>
 
 #include <protocol/amcp/AMCPCommandsImpl.h>
 #include <protocol/amcp/AMCPProtocolStrategy.h>
@@ -140,6 +141,8 @@ struct server::impl
 
         setup_amcp_command_repo();
         CASPAR_LOG(info) << L"Initialized command repository.";
+
+        screen::set_accelerator_device(accelerator_.get_device());
 
         module_dependencies dependencies(
             cg_registry_, producer_registry_, consumer_registry_, amcp_command_repo_wrapper_);

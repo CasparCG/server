@@ -38,6 +38,7 @@ struct texture::impl
     int               stride_ = 0;
     int               size_   = 0;
     common::bit_depth depth_;
+    vk::ImageLayout   layout_ = vk::ImageLayout::eUndefined;
 
     impl(const impl&)            = delete;
     impl& operator=(const impl&) = delete;
@@ -102,5 +103,10 @@ common::bit_depth texture::depth() const { return impl_->depth_; }
 void              texture::set_depth(common::bit_depth depth) { impl_->depth_ = depth; }
 int               texture::size() const { return impl_->size_; }
 VkImage           texture::id() const { return impl_->image_; }
+vk::ImageLayout   texture::layout() const { return impl_->layout_; }
+void              texture::set_layout(vk::ImageLayout layout) { impl_->layout_ = layout; }
+
+void texture::bind(int) {}
+void texture::unbind() {}
 
 }}} // namespace caspar::accelerator::vulkan

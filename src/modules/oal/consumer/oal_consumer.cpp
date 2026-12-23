@@ -361,6 +361,8 @@ struct oal_consumer : public core::frame_consumer
 
     std::wstring name() const override { return L"system-audio"; }
 
+    bool needs_host_frame() const override { return false; }
+
     bool has_synchronization_clock() const override { return true; }
 
     int index() const override { return 500; }

@@ -52,6 +52,7 @@ class device final
     std::future<std::shared_ptr<class texture>>
     copy_async(const array<const uint8_t>& source, int width, int height, int stride, common::bit_depth depth);
     std::future<array<const uint8_t>> copy_async(const std::shared_ptr<class texture>& source);
+    std::future<void>                 sync_async();
 
 #ifdef WIN32
     std::shared_ptr<void> d3d_interop() const;

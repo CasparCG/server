@@ -55,4 +55,34 @@ inline void transitionImageLayout(const vk::Image&        image,
     cmdBuffer.pipelineBarrier2(dep_info);
 }
 
+inline void layout_sync(vk::ImageLayout layout, vk::AccessFlags2& access, vk::PipelineStageFlags2& stage)
+{
+    switch (layout) {
+        case vk::ImageLayout::eUndefined:
+            access = vk::AccessFlagBits2::eNone;
+            stage  = vk::PipelineStageFlagBits2::eTopOfPipe;
+            break;
+        case vk::ImageLayout::eRenderingLocalRead:
+            access = vk::AccessFlagBits2::eColorAttachmentWrite | vk::AccessFlagBits2::eInputAttachmentRead;
+            stage  = vk::PipelineStageFlagBits2::eColorAttachmentOutput | vk::PipelineStageFlagBits2::eFragmentShader;
+            break;
+        case vk::ImageLayout::eShaderReadOnlyOptimal:
+            access = vk::AccessFlagBits2::eShaderRead;
+            stage  = vk::PipelineStageFlagBits2::eFragmentShader;
+            break;
+        case vk::ImageLayout::eTransferSrcOptimal:
+            access = vk::AccessFlagBits2::eTransferRead;
+            stage  = vk::PipelineStageFlagBits2::eTransfer;
+            break;
+        case vk::ImageLayout::eTransferDstOptimal:
+            access = vk::AccessFlagBits2::eTransferWrite;
+            stage  = vk::PipelineStageFlagBits2::eTransfer;
+            break;
+        default:
+            access = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+            stage  = vk::PipelineStageFlagBits2::eAllCommands;
+            break;
+    }
+}
+
 }}} // namespace caspar::accelerator::vulkan
