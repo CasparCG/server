@@ -34,6 +34,8 @@
 
 namespace caspar { namespace accelerator { namespace vulkan {
 
+class texture;
+
 class image_kernel final : public std::enable_shared_from_this<image_kernel>
 {
     image_kernel(const image_kernel&);
@@ -44,6 +46,9 @@ class image_kernel final : public std::enable_shared_from_this<image_kernel>
     ~image_kernel();
 
     spl::shared_ptr<class renderpass> create_renderpass(uint32_t width, uint32_t height);
+    void                              wait_for_last_submit();
+    std::shared_ptr<class texture>    clone_attachment(const std::shared_ptr<class texture>& source);
+    void                              prepare_for_sampling(const std::shared_ptr<class texture>& source);
 
   private:
     struct impl;

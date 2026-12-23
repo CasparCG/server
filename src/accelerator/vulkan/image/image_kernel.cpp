@@ -291,15 +291,19 @@ struct image_kernel::impl
         }
 
         cmd_ctx_.record_and_submit([&](vk::CommandBuffer cmd) {
-            transitionImageLayout(
-                tex->id(),
-                vk::ImageLayout::eUndefined,
-                vk::AccessFlagBits2::eNone,
-                vk::PipelineStageFlagBits2::eTopOfPipe,
-                vk::ImageLayout::eRenderingLocalRead,
-                vk::AccessFlagBits2::eColorAttachmentWrite | vk::AccessFlagBits2::eInputAttachmentRead,
-                vk::PipelineStageFlagBits2::eColorAttachmentOutput | vk::PipelineStageFlagBits2::eFragmentShader,
-                cmd);
+            vk::AccessFlags2        src_access;
+            vk::PipelineStageFlags2 src_stage;
+            layout_sync(tex->layout(), src_access, src_stage);
+            transitionImageLayout(tex->id(),
+                                  tex->layout(),
+                                  src_access,
+                                  src_stage,
+                                  vk::ImageLayout::eRenderingLocalRead,
+                                  vk::AccessFlagBits2::eColorAttachmentWrite | vk::AccessFlagBits2::eInputAttachmentRead,
+                                  vk::PipelineStageFlagBits2::eColorAttachmentOutput |
+                                      vk::PipelineStageFlagBits2::eFragmentShader,
+                                  cmd);
+            tex->set_layout(vk::ImageLayout::eRenderingLocalRead);
         });
 
         tex->set_depth(depth_);
@@ -455,6 +459,97 @@ struct image_kernel::impl
 
         return {std::move(coords), uniforms};
     }
+
+    void wait_for_last_submit()
+    {
+        auto& ctx = frames_[current_frame_index_ % frame_buffer_size];
+        if (ctx.token && !cmd_ctx_.wait(ctx.token)) {
+            CASPAR_LOG(warning) << L"[Vulkan image_kernel] Timeout waiting for mix completion";
+        }
+    }
+
+    std::shared_ptr<texture> clone_attachment(const std::shared_ptr<texture>& source)
+    {
+        auto clone = create_attachment(source->width(), source->height(), 4);
+
+        auto token = cmd_ctx_.record_and_submit([&](vk::CommandBuffer cmd) {
+            vk::AccessFlags2        src_access;
+            vk::PipelineStageFlags2 src_stage;
+            layout_sync(source->layout(), src_access, src_stage);
+            transitionImageLayout(source->id(),
+                                  source->layout(),
+                                  src_access,
+                                  src_stage,
+                                  vk::ImageLayout::eTransferSrcOptimal,
+                                  vk::AccessFlagBits2::eTransferRead,
+                                  vk::PipelineStageFlagBits2::eTransfer,
+                                  cmd);
+            layout_sync(clone->layout(), src_access, src_stage);
+            transitionImageLayout(clone->id(),
+                                  clone->layout(),
+                                  src_access,
+                                  src_stage,
+                                  vk::ImageLayout::eTransferDstOptimal,
+                                  vk::AccessFlagBits2::eTransferWrite,
+                                  vk::PipelineStageFlagBits2::eTransfer,
+                                  cmd);
+
+            vk::ImageCopy region{};
+            region.srcSubresource = vk::ImageSubresourceLayers(vk::ImageAspectFlagBits::eColor, 0, 0, 1);
+            region.dstSubresource = vk::ImageSubresourceLayers(vk::ImageAspectFlagBits::eColor, 0, 0, 1);
+            region.extent = vk::Extent3D{static_cast<uint32_t>(source->width()), static_cast<uint32_t>(source->height()), 1};
+            cmd.copyImage(source->id(),
+                          vk::ImageLayout::eTransferSrcOptimal,
+                          clone->id(),
+                          vk::ImageLayout::eTransferDstOptimal,
+                          region);
+
+            transitionImageLayout(clone->id(),
+                                  vk::ImageLayout::eTransferDstOptimal,
+                                  vk::AccessFlagBits2::eTransferWrite,
+                                  vk::PipelineStageFlagBits2::eTransfer,
+                                  vk::ImageLayout::eRenderingLocalRead,
+                                  vk::AccessFlagBits2::eColorAttachmentWrite,
+                                  vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                  cmd);
+            transitionImageLayout(source->id(),
+                                  vk::ImageLayout::eTransferSrcOptimal,
+                                  vk::AccessFlagBits2::eTransferRead,
+                                  vk::PipelineStageFlagBits2::eTransfer,
+                                  vk::ImageLayout::eRenderingLocalRead,
+                                  vk::AccessFlagBits2::eColorAttachmentWrite,
+                                  vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                                  cmd);
+            clone->set_layout(vk::ImageLayout::eRenderingLocalRead);
+            source->set_layout(vk::ImageLayout::eRenderingLocalRead);
+        });
+        if (!cmd_ctx_.wait(token)) {
+            CASPAR_LOG(warning) << L"[Vulkan image_kernel] Timeout waiting for texture clone";
+        }
+
+        return clone;
+    }
+
+    void prepare_for_sampling(const std::shared_ptr<texture>& source)
+    {
+        auto token = cmd_ctx_.record_and_submit([&](vk::CommandBuffer cmd) {
+            vk::AccessFlags2        src_access;
+            vk::PipelineStageFlags2 src_stage;
+            layout_sync(source->layout(), src_access, src_stage);
+            transitionImageLayout(source->id(),
+                                  source->layout(),
+                                  src_access,
+                                  src_stage,
+                                  vk::ImageLayout::eShaderReadOnlyOptimal,
+                                  vk::AccessFlagBits2::eShaderRead,
+                                  vk::PipelineStageFlagBits2::eFragmentShader,
+                                  cmd);
+            source->set_layout(vk::ImageLayout::eShaderReadOnlyOptimal);
+        });
+        if (!cmd_ctx_.wait(token)) {
+            CASPAR_LOG(warning) << L"[Vulkan image_kernel] Timeout waiting for sampling transition";
+        }
+    }
 };
 
 image_kernel::image_kernel(const spl::shared_ptr<device>& device, common::bit_depth depth)
@@ -466,6 +561,18 @@ image_kernel::~image_kernel() {}
 spl::shared_ptr<renderpass> image_kernel::create_renderpass(uint32_t width, uint32_t height)
 {
     return impl_->create_renderpass(width, height);
+}
+
+void image_kernel::wait_for_last_submit() { impl_->wait_for_last_submit(); }
+
+std::shared_ptr<texture> image_kernel::clone_attachment(const std::shared_ptr<texture>& source)
+{
+    return impl_->clone_attachment(source);
+}
+
+void image_kernel::prepare_for_sampling(const std::shared_ptr<texture>& source)
+{
+    impl_->prepare_for_sampling(source);
 }
 
 } // namespace caspar::accelerator::vulkan

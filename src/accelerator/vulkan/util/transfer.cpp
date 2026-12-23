@@ -65,10 +65,13 @@ transfer::copy_async(const array<const uint8_t>& source, int width, int height, 
                                vk::Extent3D(width, height, 1));
 
     ctx_->record_and_submit([&](vk::CommandBuffer cmd) {
+        vk::AccessFlags2        src_access;
+        vk::PipelineStageFlags2 src_stage;
+        layout_sync(tex->layout(), src_access, src_stage);
         transitionImageLayout(tex->id(),
-                              vk::ImageLayout::eUndefined,
-                              vk::AccessFlagBits2::eNone,
-                              vk::PipelineStageFlagBits2::eTopOfPipe,
+                              tex->layout(),
+                              src_access,
+                              src_stage,
 
                               vk::ImageLayout::eTransferDstOptimal,
                               vk::AccessFlagBits2::eTransferWrite,
@@ -86,6 +89,7 @@ transfer::copy_async(const array<const uint8_t>& source, int width, int height, 
                               vk::AccessFlagBits2::eShaderRead,
                               vk::PipelineStageFlagBits2::eFragmentShader,
                               cmd);
+        tex->set_layout(vk::ImageLayout::eShaderReadOnlyOptimal);
     });
 
     return make_ready_future(std::move(tex));
@@ -109,16 +113,20 @@ std::future<array<const uint8_t>> transfer::copy_async(const std::shared_ptr<tex
     copyInfo.setRegions(region);
 
     auto token = ctx_->record_and_submit([&](vk::CommandBuffer cmd) {
+        vk::AccessFlags2        src_access;
+        vk::PipelineStageFlags2 src_stage;
+        layout_sync(source->layout(), src_access, src_stage);
         transitionImageLayout(source->id(),
-                              vk::ImageLayout::eRenderingLocalRead,
-                              vk::AccessFlagBits2::eColorAttachmentWrite,
-                              vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+                              source->layout(),
+                              src_access,
+                              src_stage,
 
                               vk::ImageLayout::eTransferSrcOptimal,
-                              vk::AccessFlagBits2::eHostRead,
-                              vk::PipelineStageFlagBits2::eHost,
+                              vk::AccessFlagBits2::eTransferRead,
+                              vk::PipelineStageFlagBits2::eTransfer,
                               cmd);
         cmd.copyImageToBuffer2(copyInfo);
+        source->set_layout(vk::ImageLayout::eTransferSrcOptimal);
     });
 
     return std::async(std::launch::deferred, [this, buf = std::move(buf), token]() mutable {

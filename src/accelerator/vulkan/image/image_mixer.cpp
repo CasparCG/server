@@ -46,6 +46,7 @@
 #include <core/video_format.h>
 
 #include <any>
+#include <queue>
 #include <vector>
 
 namespace caspar { namespace accelerator { namespace vulkan {
@@ -74,10 +75,11 @@ struct layer
 
 class image_renderer
 {
-    spl::shared_ptr<device> vulkan_;
-    image_kernel            kernel_;
-    const size_t            max_frame_size_;
-    common::bit_depth       depth_;
+    spl::shared_ptr<device>                                   vulkan_;
+    image_kernel                                              kernel_;
+    const size_t                                              max_frame_size_;
+    common::bit_depth                                         depth_;
+    std::queue<std::future<array<const std::uint8_t>>>        host_readbacks_;
 
   public:
     explicit image_renderer(const spl::shared_ptr<device>& vulkan, const size_t max_frame_size, common::bit_depth depth)
@@ -94,31 +96,42 @@ class image_renderer
         if (layers.empty()) { // Bypass GPU with empty frame.
             static const std::vector<uint8_t, boost::alignment::aligned_allocator<uint8_t, 32>> buffer(max_frame_size_,
                                                                                                        0);
+            host_readbacks_.push(make_ready_future(array<const std::uint8_t>()));
             return make_ready_future<std::tuple<array<const std::uint8_t>, std::shared_ptr<core::texture>>>(
                 {array<const std::uint8_t>(buffer.data(), format_desc.size, true), nullptr});
         }
 
-        // Record + submit synchronously on the caller's (mixer) thread; the only
-        // CPU wait is the readback future's .get() downstream (it consumes bytes).
         auto pass   = kernel_.create_renderpass(format_desc.square_width, format_desc.square_height);
         auto target = pass->default_attachment();
         draw(target, std::move(layers), format_desc, pass);
 
         pass->commit();
+        kernel_.wait_for_last_submit();
 
-        // No consumer wants the bytes on the host: skip the GPU->host
-        if (!need_host_frame) {
-            return make_ready_future<std::tuple<array<const std::uint8_t>, std::shared_ptr<core::texture>>>(
-                {array<const std::uint8_t>(), nullptr});
+        // Read back from a clone so the screen consumer can keep sampling the
+        // mixed texture while NDI and other host consumers pull host pixels.
+        if (need_host_frame) {
+            auto host_texture = kernel_.clone_attachment(target);
+            host_readbacks_.push(vulkan_->transfer().copy_async(host_texture));
+        } else {
+            host_readbacks_.push(make_ready_future(array<const std::uint8_t>()));
         }
 
-        auto readback = vulkan_->transfer().copy_async(target);
+        kernel_.prepare_for_sampling(target);
 
-        return std::async(std::launch::deferred,
-                          [readback = std::move(readback)]() mutable
-                          -> std::tuple<array<const std::uint8_t>, std::shared_ptr<core::texture>> {
-                              return {std::move(readback.get()), nullptr};
-                          });
+        return make_ready_future<std::tuple<array<const std::uint8_t>, std::shared_ptr<core::texture>>>(
+            {array<const std::uint8_t>(), target});
+    }
+
+    std::future<array<const std::uint8_t>> take_host_readback()
+    {
+        if (host_readbacks_.empty()) {
+            return make_ready_future(array<const std::uint8_t>());
+        }
+
+        auto future = std::move(host_readbacks_.front());
+        host_readbacks_.pop();
+        return future;
     }
 
     common::bit_depth depth() const { return depth_; }
@@ -348,6 +361,8 @@ struct image_mixer::impl
         return renderer_(std::move(layers_), format_desc, need_host_frame);
     }
 
+    std::future<array<const std::uint8_t>> take_host_readback() { return renderer_.take_host_readback(); }
+
     core::mutable_frame create_frame(const void* tag, const core::pixel_format_desc& desc) override
     {
         return create_frame(tag, desc, common::bit_depth::bit8);
@@ -415,10 +430,7 @@ image_mixer::render(const core::video_format_desc& format_desc, bool need_host_f
 {
     return impl_->render(format_desc, need_host_frame);
 }
-std::future<array<const std::uint8_t>> image_mixer::take_host_readback()
-{
-    return make_ready_future(array<const std::uint8_t>());
-}
+std::future<array<const std::uint8_t>> image_mixer::take_host_readback() { return impl_->take_host_readback(); }
 core::mutable_frame image_mixer::create_frame(const void* tag, const core::pixel_format_desc& desc)
 {
     return impl_->create_frame(tag, desc);

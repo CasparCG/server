@@ -161,6 +161,7 @@ void renderpass::commit()
                             vk::DependencyInfo dependencyInfo{};
                             dependencyInfo.setImageMemoryBarriers(memoryBarrier);
                             cmd_buffer.pipelineBarrier2(dependencyInfo);
+                            previous_attachment->set_layout(vk::ImageLayout::eShaderReadOnlyOptimal);
                         }
                     }
 

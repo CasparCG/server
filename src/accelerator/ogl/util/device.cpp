@@ -30,6 +30,7 @@
 #include <common/env.h>
 #include <common/except.h>
 #include <common/gl/gl_check.h>
+#include <common/log.h>
 #include <common/os/thread.h>
 
 #include <GL/glew.h>
@@ -295,21 +296,15 @@ struct device::impl : public std::enable_shared_from_this<impl>
 
     std::future<array<const uint8_t>> copy_async(const std::shared_ptr<texture>& source)
     {
-        auto gpu_done = spawn_async([=, this](yield_context yield) {
-            auto buf = create_buffer(source->size(), false);
-            source->copy_to(*buf);
-
+        // CPU reads from a mapped PBO are very slow on some GPUs. Wait for the
+        // mix to finish, then copy the texture straight into cached host memory.
+        return spawn_async([=, this](yield_context yield) {
             auto fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
             wait_for_fence(fence, yield);
-            return buf;
-        });
 
-        // Keep the GL thread free: memcpy out of the mapped PBO on a worker.
-        return std::async(std::launch::async, [gpu_done = std::move(gpu_done)]() mutable {
-            auto buf     = gpu_done.get();
-            auto size    = static_cast<std::size_t>(buf->size());
+            auto size    = static_cast<std::size_t>(source->size());
             auto storage = std::shared_ptr<void>(std::malloc(size), std::free);
-            std::memcpy(storage.get(), buf->data(), size);
+            source->copy_to(storage.get());
             return array<const uint8_t>(reinterpret_cast<uint8_t*>(storage.get()), size, std::move(storage));
         });
     }

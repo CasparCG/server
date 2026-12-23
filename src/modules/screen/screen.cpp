@@ -23,12 +23,49 @@
 
 #include "consumer/screen_consumer.h"
 
+#include <accelerator/accelerator.h>
 #include <core/consumer/frame_consumer.h>
+
+#include <boost/property_tree/ptree.hpp>
+#include <vector>
+
+#ifdef ENABLE_VULKAN
+#include "consumer/screen_consumer_vk.h"
+#include <accelerator/vulkan/util/device.h>
+#endif
 
 namespace caspar { namespace screen {
 
+namespace {
+std::shared_ptr<accelerator::accelerator_device> g_device;
+}
+
+void set_accelerator_device(std::shared_ptr<accelerator::accelerator_device> device) { g_device = std::move(device); }
+
 void init(const core::module_dependencies& dependencies)
 {
+#ifdef ENABLE_VULKAN
+    auto vk_device = std::dynamic_pointer_cast<accelerator::vulkan::device>(g_device);
+    if (vk_device) {
+        dependencies.consumer_registry->register_consumer_factory(
+            L"Screen Consumer",
+            [vk_device](const std::vector<std::wstring>&                         params,
+                        const core::video_format_repository&                     format_repository,
+                        const std::vector<spl::shared_ptr<core::video_channel>>& channels,
+                        const core::channel_info&                                channel_info) {
+                return create_vulkan_consumer(vk_device, params, format_repository, channels, channel_info);
+            });
+        dependencies.consumer_registry->register_preconfigured_consumer_factory(
+            L"screen",
+            [vk_device](const boost::property_tree::wptree&                      ptree,
+                        const core::video_format_repository&                     format_repository,
+                        const std::vector<spl::shared_ptr<core::video_channel>>& channels,
+                        const core::channel_info&                                channel_info) {
+                return create_preconfigured_vulkan_consumer(vk_device, ptree, format_repository, channels, channel_info);
+            });
+        return;
+    }
+#endif
     dependencies.consumer_registry->register_consumer_factory(L"Screen Consumer", create_consumer);
     dependencies.consumer_registry->register_preconfigured_consumer_factory(L"screen", create_preconfigured_consumer);
 }

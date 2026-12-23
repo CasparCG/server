@@ -139,6 +139,13 @@ struct texture::impl
             id_, 0, FORMAT[stride_], TYPE[depth_ == common::bit_depth::bit8 ? 0 : 1][stride_], size_, nullptr));
         dst.unbind();
     }
+
+    void copy_to(void* dst)
+    {
+        GL(glBindBuffer(GL_PIXEL_PACK_BUFFER, 0));
+        GL(glGetTextureImage(
+            id_, 0, FORMAT[stride_], TYPE[depth_ == common::bit_depth::bit8 ? 0 : 1][stride_], size_, dst));
+    }
 };
 
 texture::texture(int width, int height, int stride, common::bit_depth depth)
@@ -165,6 +172,7 @@ void texture::copy_from(int source) { impl_->copy_from(source); }
 void              texture::copy_from(buffer& source) { impl_->copy_from(source); }
 void              texture::copy_from(const texture& source) { impl_->copy_from(source); }
 void              texture::copy_to(buffer& dest) { impl_->copy_to(dest); }
+void              texture::copy_to(void* dest) { impl_->copy_to(dest); }
 int               texture::width() const { return impl_->width_; }
 int               texture::height() const { return impl_->height_; }
 int               texture::stride() const { return impl_->stride_; }

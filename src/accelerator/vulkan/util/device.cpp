@@ -115,9 +115,14 @@ struct device::impl : public std::enable_shared_from_this<impl>
                                     .set_debug_callback(default_debug_callback)
 #endif
                                     .set_app_name("CasparCG")
-                                    .set_headless(true)
+                                    .set_headless(false)
                                     .set_engine_name("CasparCG")
-                                    .require_api_version(VK_API_VERSION_1_3);
+                                    .require_api_version(VK_API_VERSION_1_3)
+#ifdef WIN32
+                                    .enable_extension(VK_KHR_SURFACE_EXTENSION_NAME)
+                                    .enable_extension(VK_KHR_WIN32_SURFACE_EXTENSION_NAME)
+#endif
+        ;
         auto instance_ret = instance_builder.build();
         if (!instance_ret) {
             CASPAR_THROW_EXCEPTION(caspar_exception()
@@ -150,6 +155,10 @@ struct device::impl : public std::enable_shared_from_this<impl>
                            .set_required_features_13(features13)
                            .add_required_extension(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME)
                            .add_required_extension_features(localReadFeatures)
+#ifdef WIN32
+                           .add_required_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME)
+                           .defer_surface_initialization()
+#endif
                            .prefer_gpu_device_type(vkb::PreferredDeviceType::discrete)
                            .select();
         if (!gpu_res) {
@@ -437,6 +446,8 @@ device::~device() {}
 
 vk::PhysicalDeviceMemoryProperties device::getMemoryProperties() { return impl_->_memoryProperties; }
 vk::Device                         device::getVkDevice() const { return impl_->_device; }
+vk::Instance                       device::instance() const { return impl_->_vkb_instance.instance; }
+vk::PhysicalDevice                 device::physical_device() const { return impl_->_physical_device; }
 std::shared_ptr<vulkan_queue>      device::queue() { return impl_->_queue; }
 class transfer&                    device::transfer() { return *impl_->transfer_; }
 

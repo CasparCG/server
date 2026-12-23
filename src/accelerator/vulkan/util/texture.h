@@ -28,7 +28,7 @@
 
 namespace caspar { namespace accelerator { namespace vulkan {
 
-class texture final
+class texture final : public core::texture
 {
   public:
     texture(int               width,
@@ -55,6 +55,11 @@ class texture final
     void              set_depth(common::bit_depth depth);
     int               size() const;
     VkImage           id() const;
+    vk::ImageLayout   layout() const;
+    void              set_layout(vk::ImageLayout layout);
+
+    void bind(int index) override;
+    void unbind() override;
 
   private:
     struct impl;
