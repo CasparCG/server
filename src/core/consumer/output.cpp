@@ -369,9 +369,15 @@ struct output::impl
         wait_pending_sends();
 
         monitor::state state;
-        for (auto& p : active_consumers_) {
-            state["port"][p.first]             = p.second->state();
-            state["port"][p.first]["consumer"] = p.second->name();
+        {
+            std::lock_guard<std::mutex> lock(consumers_mutex_);
+            for (auto& p : active_consumers_) {
+                if (consumers_.find(p.first) == consumers_.end()) {
+                    continue;
+                }
+                state["port"][p.first]             = p.second->state();
+                state["port"][p.first]["consumer"] = p.second->name();
+            }
         }
         state_ = std::move(state);
 

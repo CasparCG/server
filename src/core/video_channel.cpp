@@ -85,6 +85,7 @@ struct video_channel::impl final
     std::mutex              host_mutex_;
     std::condition_variable host_cond_;
     std::queue<host_job>    host_queue_;
+    std::queue<host_job>    host_discard_;
     std::atomic<bool>       host_abort_{false};
     int                     host_pending_ = 0;
     std::thread             host_thread_;
@@ -141,31 +142,44 @@ struct video_channel::impl final
 
         host_thread_ = std::thread([this] {
             set_thread_name(L"channel-host-" + std::to_wstring(channel_info_.index));
-            while (!host_abort_) {
+            while (true) {
                 host_job job;
+                bool     discard = false;
                 {
                     std::unique_lock<std::mutex> lock(host_mutex_);
-                    host_cond_.wait(lock, [&] { return host_abort_ || !host_queue_.empty(); });
-                    if (host_abort_ && host_queue_.empty()) {
+                    host_cond_.wait(lock, [&] {
+                        return host_abort_ || !host_queue_.empty() || !host_discard_.empty();
+                    });
+                    if (!host_discard_.empty()) {
+                        job     = std::move(host_discard_.front());
+                        host_discard_.pop();
+                        discard = true;
+                    } else if (host_abort_ && host_queue_.empty()) {
                         break;
+                    } else {
+                        job = std::move(host_queue_.front());
+                        host_queue_.pop();
                     }
-                    job = std::move(host_queue_.front());
-                    host_queue_.pop();
                 }
 
                 try {
-                    auto frame  = mixer::attach_host_bytes(std::move(job.frame), job.host.get());
-                    auto frame2 = mixer::attach_host_bytes(std::move(job.frame2), job.host2.get());
-                    output_.deliver_host_frames(frame, frame2);
+                    if (discard) {
+                        job.host.get();
+                        job.host2.get();
+                    } else {
+                        auto frame  = mixer::attach_host_bytes(std::move(job.frame), job.host.get());
+                        auto frame2 = mixer::attach_host_bytes(std::move(job.frame2), job.host2.get());
+                        output_.deliver_host_frames(frame, frame2);
+                    }
                 } catch (...) {
                     CASPAR_LOG_CURRENT_EXCEPTION();
                 }
 
-                {
+                if (!discard) {
                     std::lock_guard<std::mutex> lock(host_mutex_);
                     --host_pending_;
+                    host_cond_.notify_all();
                 }
-                host_cond_.notify_all();
             }
         });
 
@@ -239,40 +253,31 @@ struct video_channel::impl final
                         if (frame_accepted && mixed_frame && need_host_frame) {
                             const bool wait_for_host = output_.host_consumer_needs_sync();
                             constexpr std::size_t max_host_queue = 4;
-                            while (true) {
-                                host_job dropped;
-                                bool     drop = false;
-                                {
-                                    std::lock_guard<std::mutex> lock(host_mutex_);
-                                    if (host_queue_.size() < max_host_queue) {
-                                        host_queue_.push(std::move(job));
-                                        ++host_pending_;
-                                        break;
-                                    }
-                                    dropped = std::move(host_queue_.front());
-                                    host_queue_.pop();
-                                    --host_pending_;
-                                    drop = true;
-                                }
-                                if (drop) {
-                                    CASPAR_LOG(warning) << print() << " Dropped a delayed host frame.";
-                                    try {
-                                        dropped.host.get();
-                                        dropped.host2.get();
-                                    } catch (...) {
-                                        CASPAR_LOG_CURRENT_EXCEPTION();
-                                    }
-                                    host_cond_.notify_all();
+                            bool queued = false;
+                            {
+                                std::lock_guard<std::mutex> lock(host_mutex_);
+                                if (host_queue_.size() < max_host_queue) {
+                                    host_queue_.push(std::move(job));
+                                    ++host_pending_;
+                                    queued = true;
+                                } else {
+                                    host_discard_.push(std::move(job));
                                 }
                             }
-                            host_cond_.notify_one();
-                            if (wait_for_host) {
-                                std::unique_lock<std::mutex> lock(host_mutex_);
-                                host_cond_.wait(lock, [&] { return host_pending_ == 0; });
+                            if (queued) {
+                                host_cond_.notify_one();
+                                if (wait_for_host) {
+                                    std::unique_lock<std::mutex> lock(host_mutex_);
+                                    host_cond_.wait(lock, [&] { return host_pending_ == 0; });
+                                }
+                            } else {
+                                CASPAR_LOG(warning) << print() << " Dropped a delayed host frame.";
+                                host_cond_.notify_one();
                             }
                         } else {
-                            job.host.get();
-                            job.host2.get();
+                            std::lock_guard<std::mutex> lock(host_mutex_);
+                            host_discard_.push(std::move(job));
+                            host_cond_.notify_one();
                         }
                     }
                     output_.finish_frame();
