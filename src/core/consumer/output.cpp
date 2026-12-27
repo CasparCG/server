@@ -23,6 +23,7 @@
 #include "channel_info.h"
 #include "frame_consumer.h"
 
+#include "../channel_clock.h"
 #include "../frame/frame.h"
 #include "../frame/pixel_format.h"
 
@@ -51,16 +52,20 @@ struct output::impl
     std::mutex                                     consumers_mutex_;
     std::map<int, spl::shared_ptr<frame_consumer>> consumers_;
 
-    std::optional<time_point_t> time_;
+    std::optional<time_point_t>   time_;
+    std::optional<clock_follower> follower_;
 
   public:
     impl(const spl::shared_ptr<diagnostics::graph>& graph,
          const video_format_desc&                   format_desc,
-         const core::channel_info&                  channel_info)
+         const core::channel_info&                  channel_info,
+         std::shared_ptr<channel_clock>             leader)
         : graph_(graph)
         , channel_info_(channel_info)
         , format_desc_(format_desc)
     {
+        if (leader)
+            follower_.emplace(channel_info.index, std::move(leader));
     }
 
     void add(int index, spl::shared_ptr<frame_consumer> consumer)
@@ -116,6 +121,22 @@ struct output::impl
         return false;
     }
 
+    // Keep the pace of a channel where no consumer provides a clock
+    void wait_for_tick(std::optional<time_point_t> time)
+    {
+        if (follower_ && follower_->wait(format_desc_.framerate)) {
+            time_.reset();
+            return;
+        }
+
+        if (!time) {
+            time = std::chrono::high_resolution_clock::now();
+        } else {
+            std::this_thread::sleep_until(*time);
+        }
+        time_ = *time + std::chrono::microseconds(static_cast<int>(1e6 / format_desc_.hz));
+    }
+
     void operator()(const const_frame&             input_frame1,
                     const const_frame&             input_frame2,
                     const core::video_format_desc& format_desc)
@@ -141,12 +162,7 @@ struct output::impl
         // If no frame is provided, this should only happen when the channel has no consumers.
         // Take a shortcut and perform the sleep to let the channel tick correctly.
         if (!input_frame1) {
-            if (!time) {
-                time = std::chrono::high_resolution_clock::now();
-            } else {
-                std::this_thread::sleep_until(*time);
-            }
-            time_ = *time + std::chrono::microseconds(static_cast<int>(1e6 / format_desc_.hz));
+            wait_for_tick(time);
 
             // The state is otherwise only rebuilt below, so without this the last removed consumer
             // would keep being reported in INFO / OSC.
@@ -238,14 +254,11 @@ struct output::impl
             consumers.begin(), consumers.end(), [](auto& p) { return !p.second->has_synchronization_clock(); });
 
         if (needs_sync) {
-            if (!time) {
-                time = std::chrono::high_resolution_clock::now();
-            } else {
-                std::this_thread::sleep_until(*time);
-            }
-            time_ = *time + std::chrono::microseconds(static_cast<int>(1e6 / format_desc_.hz));
+            wait_for_tick(time);
         } else {
             time_.reset();
+            if (follower_)
+                follower_->reset();
         }
     }
 
@@ -254,8 +267,9 @@ struct output::impl
 
 output::output(const spl::shared_ptr<diagnostics::graph>& graph,
                const video_format_desc&                   format_desc,
-               const core::channel_info&                  channel_info)
-    : impl_(new impl(graph, format_desc, channel_info))
+               const core::channel_info&                  channel_info,
+               std::shared_ptr<channel_clock>             leader)
+    : impl_(new impl(graph, format_desc, channel_info, std::move(leader)))
 {
 }
 output::~output() {}

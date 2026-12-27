@@ -75,6 +75,8 @@ class video_channel final
                            const video_format_desc&                  format_desc,
                            color_space                               default_color_space,
                            std::unique_ptr<image_mixer>              image_mixer,
+                           spl::shared_ptr<channel_clock>            clock,
+                           std::shared_ptr<channel_clock>            leader,
                            std::function<void(core::monitor::state)> on_tick);
     ~video_channel();
 
