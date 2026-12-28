@@ -87,8 +87,8 @@ bool clock_follower::wait(const boost::rational<int>& rate)
         return false;
 
     const auto rejoined = stalled_;
-    const auto jumped =
-        !stalled_ && position_ != 0 && leader_->ticks_ > position_ + boost::rational_cast<int>(leader_->rate_);
+    const auto limit    = std::max<std::uint64_t>(step, boost::rational_cast<int>(leader_->rate_)); // at least a second
+    const auto jumped   = !stalled_ && position_ != 0 && leader_->ticks_ > position_ + limit;
     if (rejoined || jumped || position_ == 0) {
         // At the same framerate, a route from the leader can hold a spare frame. Start a tick early to use it up
         position_ = std::max(current, 2 * step) - step;
