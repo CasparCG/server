@@ -83,8 +83,16 @@ bool clock_follower::wait(const boost::rational<int>& rate)
     const auto step    = static_cast<std::uint64_t>(ratio.numerator());
     const auto current = leader_->ticks_ - leader_->ticks_ % step;
 
-    if (stalled_ && leader_->ticks_ == stalled_ticks_)
-        return false;
+    if (stalled_) {
+        // The leader can run fast at first, to catch up. Rejoin once it has kept a normal pace for five frames
+        if (++stall_frames_ < 5)
+            return false;
+        const auto advanced = leader_->ticks_ - stalled_ticks_;
+        stalled_ticks_      = leader_->ticks_;
+        stall_frames_       = 0;
+        if (advanced < 3 * step || advanced > 7 * step)
+            return false;
+    }
 
     const auto rejoined = stalled_;
     const auto limit    = std::max<std::uint64_t>(step, boost::rational_cast<int>(leader_->rate_)); // at least a second
@@ -101,6 +109,7 @@ bool clock_follower::wait(const boost::rational<int>& rate)
         if (!leader_->cond_.wait_for(lock, timeout, [&] { return leader_->ticks_ != seen || leader_->stopped_; })) {
             stalled_       = true;
             stalled_ticks_ = seen;
+            stall_frames_  = 0;
             lock.unlock();
             CASPAR_LOG(warning) << print() << L" the clock has stalled. Using its own timer.";
             return false;

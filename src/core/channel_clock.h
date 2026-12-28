@@ -73,6 +73,7 @@ class clock_follower final
     boost::rational<int>                 ratio_;             // ticks of the leader per tick of this channel
     std::uint64_t                        position_      = 0; // tick of the leader to run on next, 0 if not yet known
     std::uint64_t                        stalled_ticks_ = 0;
+    int                                  stall_frames_  = 0; // own frames since the pace of the leader was checked
     bool                                 stalled_       = false;
 };
 
