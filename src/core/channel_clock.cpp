@@ -107,6 +107,9 @@ bool clock_follower::wait(const boost::rational<int>& rate)
         }
         if (leader_->stopped_)
             return false;
+        // If the leader changed framerate then position_ no longer applies. The next call finds a new one
+        if (leader_->rate_ / rate != ratio)
+            return (leader_->rate_ / rate).denominator() == 1;
     }
     position_ += step;
     lock.unlock();
