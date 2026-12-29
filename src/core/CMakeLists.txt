@@ -30,6 +30,7 @@ set(SOURCES
 		producer/layer.cpp
 		producer/stage.cpp
 
+		channel_clock.cpp
 		video_channel.cpp
 		video_format.cpp
 )
@@ -70,6 +71,7 @@ set(HEADERS
 		producer/layer.h
 		producer/stage.h
 
+		channel_clock.h
 		fwd.h
 		module_dependencies.h
 		StdAfx.h

@@ -31,6 +31,7 @@
 #include <common/ptree.h>
 #include <common/utf.h>
 
+#include <core/channel_clock.h>
 #include <core/consumer/output.h>
 #include <core/diagnostics/call_context.h>
 #include <core/diagnostics/osd_graph.h>
@@ -57,6 +58,7 @@
 #include <boost/asio.hpp>
 #include <boost/format.hpp>
 #include <boost/property_tree/ptree.hpp>
+#include <boost/regex.hpp>
 
 #include <thread>
 #include <utility>
@@ -281,11 +283,54 @@ struct server::impl
         accelerator_.set_backend(backend);
     }
 
+    // For each channel, the channel to take its clock from. 0 to use its own
+    std::vector<int> find_clock_leaders(const boost::property_tree::wptree& pt)
+    {
+        static const boost::wregex expr(L"channel:([1-9]\\d{0,3})", boost::regex::icase);
+
+        std::vector<int> leaders;
+        for (auto& xml_channel : pt | witerate_children(L"configuration.channels") | welement_context_iteration) {
+            const auto     clock_str = xml_channel.second.get(L"clock", L"auto");
+            boost::wsmatch what;
+
+            leaders.push_back(boost::regex_match(clock_str, what, expr) ? std::stoi(what[1].str()) : 0);
+            if (leaders.back() == 0 && !boost::iequals(clock_str, L"auto"))
+                CASPAR_LOG(error) << L"Invalid clock for channel " << leaders.size() << L": " << clock_str;
+        }
+
+        const auto count = static_cast<int>(leaders.size());
+        for (int n = 1; n <= count; ++n) {
+            if (leaders[n - 1] > count) {
+                CASPAR_LOG(error) << L"Invalid clock for channel " << n << L": No channel with id " << leaders[n - 1];
+                leaders[n - 1] = 0;
+            }
+        }
+
+        // Only the members of a loop are reset, so look for them all before changing any
+        auto result = leaders;
+        for (int n = 1; n <= count; ++n) {
+            auto leader = leaders[n - 1];
+            for (int step = 0; step < count && leader != 0 && leader != n; ++step)
+                leader = leaders[leader - 1];
+            if (leader == n) {
+                CASPAR_LOG(error) << L"Invalid clock for channel " << n << L": It would end up following itself";
+                result[n - 1] = 0;
+            }
+        }
+        return result;
+    }
+
     std::vector<boost::property_tree::wptree> setup_channels(const boost::property_tree::wptree& pt)
     {
         using boost::property_tree::wptree;
 
         std::vector<wptree> xml_channels;
+
+        // Created before the channels, so that a channel can follow one further down
+        const auto                                  clock_leaders = find_clock_leaders(pt);
+        std::vector<spl::shared_ptr<channel_clock>> clocks;
+        for (size_t n = 0; n < clock_leaders.size(); ++n)
+            clocks.push_back(spl::make_shared<channel_clock>(static_cast<int>(n + 1)));
 
         for (auto& xml_channel : pt | witerate_children(L"configuration.channels") | welement_context_iteration) {
             xml_channels.push_back(xml_channel.second);
@@ -310,11 +355,18 @@ struct server::impl
             auto depth       = color_depth == 16 ? common::bit_depth::bit16 : common::bit_depth::bit8;
             auto default_color_space =
                 color_space_str == L"bt2020" ? core::color_space::bt2020 : core::color_space::bt709;
+
+            std::shared_ptr<channel_clock> leader;
+            if (clock_leaders.at(channel_id - 1) > 0)
+                leader = clocks.at(clock_leaders.at(channel_id - 1) - 1);
+
             auto channel =
                 spl::make_shared<video_channel>(channel_id,
                                                 format_desc,
                                                 default_color_space,
                                                 accelerator_.create_image_mixer(channel_id, depth),
+                                                clocks.at(channel_id - 1),
+                                                leader,
                                                 [channel_id, weak_client](core::monitor::state channel_state) {
                                                     monitor::state state;
                                                     state[""]["channel"][channel_id] = channel_state;

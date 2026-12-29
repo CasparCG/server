@@ -28,6 +28,7 @@ class device;
 }
 
 namespace caspar::core {
+class channel_clock;
 class stage;
 class mixer;
 class output;

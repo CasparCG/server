@@ -24,6 +24,7 @@
 #include "common/os/thread.h"
 #include "video_channel.h"
 
+#include "channel_clock.h"
 #include "video_format.h"
 
 #include "consumer/channel_info.h"
@@ -62,6 +63,8 @@ struct video_channel::impl final
         core::diagnostics::call_context::for_thread().video_channel = index;
         return spl::make_shared<caspar::diagnostics::graph>();
     }(channel_info_.index);
+
+    spl::shared_ptr<channel_clock> clock_;
 
     caspar::core::output         output_;
     spl::shared_ptr<image_mixer> image_mixer_;
@@ -104,9 +107,12 @@ struct video_channel::impl final
          const core::video_format_desc&            format_desc,
          color_space                               default_color_space,
          std::unique_ptr<image_mixer>              image_mixer,
+         spl::shared_ptr<channel_clock>            clock,
+         std::shared_ptr<channel_clock>            leader,
          std::function<void(core::monitor::state)> tick)
         : channel_info_(index, image_mixer->depth(), default_color_space)
-        , output_(graph_, format_desc, channel_info_)
+        , clock_(std::move(clock))
+        , output_(graph_, format_desc, channel_info_, std::move(leader))
         , image_mixer_(std::move(image_mixer))
         , mixer_(index, graph_, image_mixer_)
         , stage_(std::make_shared<core::stage>(index, graph_, format_desc))
@@ -153,6 +159,7 @@ struct video_channel::impl final
                     // Produce
                     caspar::timer produce_timer;
                     auto          stage_frames = (*stage_)(frame_counter_, background_routes, routesCb);
+                    clock_->tick(stage_frames.format_desc.framerate);
                     graph_->set_value("produce-time", produce_timer.elapsed() * stage_frames.format_desc.hz * 0.5);
 
                     // This is a little race prone, but at worst a new consumer will start with a frame of black
@@ -208,6 +215,7 @@ struct video_channel::impl final
     {
         CASPAR_LOG(info) << print() << " Uninitializing.";
         abort_request_ = true;
+        clock_->stop();
         thread_.join();
     }
 
@@ -253,8 +261,16 @@ video_channel::video_channel(int                                       index,
                              const core::video_format_desc&            format_desc,
                              color_space                               default_color_space,
                              std::unique_ptr<image_mixer>              image_mixer,
+                             spl::shared_ptr<channel_clock>            clock,
+                             std::shared_ptr<channel_clock>            leader,
                              std::function<void(core::monitor::state)> tick)
-    : impl_(new impl(index, format_desc, default_color_space, std::move(image_mixer), std::move(tick)))
+    : impl_(new impl(index,
+                     format_desc,
+                     default_color_space,
+                     std::move(image_mixer),
+                     std::move(clock),
+                     std::move(leader),
+                     std::move(tick)))
 {
 }
 video_channel::~video_channel() {}
