@@ -74,6 +74,8 @@ class clock_follower final
     std::uint64_t                        position_      = 0; // tick of the leader to run on next, 0 if not yet known
     std::uint64_t                        stalled_ticks_ = 0;
     int                                  stall_frames_  = 0; // own frames since the pace of the leader was checked
+    std::uint64_t                        last_ticks_    = 0;
+    int                                  idle_frames_   = 0; // own frames in a row without a tick of the leader
     bool                                 stalled_       = false;
 };
 
