@@ -254,7 +254,7 @@ bool is_valid_file(const boost::filesystem::path& filename)
         return true;
     }
 
-    boost::filesystem::ifstream file(filename);
+    boost::filesystem::ifstream file(filename, std::ios::binary);
 
     std::vector<unsigned char> buf;
     for (auto file_it = std::istreambuf_iterator<char>(file);
